@@ -1,4 +1,4 @@
-namespace flow.store.sql
+namespace flowdb
 
 // The conformance suite runs against an in-memory SQLite database through the same `Store` layer a
 // Postgres pool would drive: only the `Db` provider changes.

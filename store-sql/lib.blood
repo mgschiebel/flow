@@ -1,4 +1,4 @@
-namespace flow.store.sql
+namespace flowdb
 
 // `flow.store.Store` over `sql.Db`: one table, no provider type in any signature. Wrap a
 // `sql.pg.Open(PoolConfig{...})` (Postgres) or `sql.sqlite.Open(path, options)` (embedded) with

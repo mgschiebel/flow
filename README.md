@@ -22,7 +22,7 @@ for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
 | `audit.blood` | Append-only audit trail: `append`, `trail`, unique caller-assigned sequences. |
 | `engine.blood` | Composition: `enqueue`, `claim_next`, `heartbeat`, `complete`/`failed`/`retry`/`suspend`/`resume`/`cancel`, `run_worker`, `progress`, `read_step`. |
 | `docs/postgres.md` | Feasibility of a Postgres/SQL backend behind the facade (investigated, not implemented). |
-| `store-sql/` | `flow.store.sql`: the `Store` layer over `sql.Db` (Postgres via `sql.pg`, embedded via `sql.sqlite`). Own package: `cd store-sql && blood test`. |
+| `store-sql/` | `flowdb`: the `Store` layer over `sql.Db` (Postgres via `sql.pg`, embedded via `sql.sqlite`). Own package: `cd store-sql && blood test`. |
 | `docs/facade.md` | Why `Store` is a service + layers (decided and implemented in 0.5.0). |
 
 Everything above sits on `Store` alone: no facade change was needed for leases, retries, timers,
@@ -169,12 +169,12 @@ engine rather than the caller. Keys inside one tenant: `runs/<run>`, `steps/<run
 
 ## A real database
 
-`store-sql/` is `flow.store.sql`: the same `Store` service over `sql.Db`, with no provider type in any
+`store-sql/` is `flowdb`: the same `Store` service over `sql.Db`, with no provider type in any
 signature. Provide a `Db` and the layer together:
 
 ```blood
-provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), flow.store.sql.Records } {
-    flow.store.sql.create_schema()?          // one table, dialect-aware DDL
+provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), flowdb.Records } {
+    flowdb.create_schema()?                  // one table, dialect-aware DDL
     flow.engine.run_worker("tenant-1", "w1", now, ttl, 10, handler)?
 }
 ```

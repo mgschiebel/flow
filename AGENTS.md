@@ -26,8 +26,9 @@ Rules:
 - A database backend goes in its own package behind the facade (`store-sql/`, `docs/postgres.md`);
   never add `pg`/`sql`/`sql.pg` to this package, and never let a provider type into a public
   signature. The core package stays dependency-free and `caps: []`.
-- `store-sql/` is a separate package pinned to the released core tag. Change the core, tag, then
-  update its `Dep` tag; never point it at a branch.
+- `store-sql/` is the separate `flowdb` package, pinned to the released core tag. Change the core,
+  tag, then update its `Dep` tag; never point it at a branch. Its name must not sit under the `flow.`
+  prefix (Blood refuses a package whose names collide with its dependency's).
 - Every backend must pass `flow.store.check_store`. Never weaken or delete a conformance check to
   make a backend pass; report the violation instead.
 - Tests live in sibling `*_tests.blood` files. New non-trivial logic needs a test.

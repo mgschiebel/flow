@@ -129,5 +129,5 @@ idempotency/timer/audit semantics and every ordering guarantee stay as they are.
 3. Approved: `run_worker` keeps its pure `Claimed -> Verdict` handler for testability and replay.
 
 What shipped: 67 tests green in `provide` scopes, the core package declares `caps: []`, and
-`store-sql/` provides `flow.store.sql.Records` over `sql.Db`, passing `check_store` against
+`store-sql/` provides `flowdb.Records` over `sql.Db`, passing `check_store` against
 in-memory SQLite in local CI. See `docs/postgres.md` for the Postgres mapping.

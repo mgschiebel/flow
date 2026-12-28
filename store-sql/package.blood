@@ -1,9 +1,10 @@
 Package {
-    name: "flow.store.sql"
+    name: "flowdb"
     version: "0.1.0"
-    // The adapter holds only `sql.Db`; the provider (sql.pg or sql.sqlite) supplies it.
-    // `Clock` is required by the `sql` dependency edge, not by this package's own code.
-    caps: [.Clock, .Db]
+    // The adapter's own code uses only `sql.Db` (a call to anything else would need `needs` here and
+    // would not compile). `Clock` comes from the `sql` edge; `Fs`/`Stdio` only from the SQLite test
+    // provider (bsqlite), which the grant below names.
+    caps: [.Clock, .Db, .Fs, .Stdio]
     test_caps: [.Clock, .Db, .Fs, .Stdio]
     deps: [
         Dep {

@@ -1,8 +1,8 @@
 # Postgres-backed `Store`: feasibility (Blood 0.0.25)
 
 *Investigated December 28, 2026 against the official packages fetched with `blood pkg add`, Blood
-`0.0.25`. **Implemented in 0.5.0**: `store-sql/` is `flow.store.sql`, the `Store` layer over
-`sql.Db`, and it passes `flow.store.check_store` against in-memory SQLite. A live Postgres server has
+`0.0.25`. **Implemented in 0.5.0**: `store-sql/` is `flowdb`, the `Store` layer over `sql.Db`, and
+it passes `flow.store.check_store` against in-memory SQLite. A live Postgres server has
 not been exercised yet — that needs a database in local CI.*
 
 ## What ships in 0.0.25
@@ -128,7 +128,7 @@ Two scratch packages were used, and both pass `blood check`:
 
 ## What shipped
 
-`store-sql/` is a separate package (`flow.store.sql`, pinned to the released core tag) with:
+`store-sql/` is a separate package (`flowdb`, pinned to the released core tag) with:
 
 1. `POSTGRES_SCHEMA` / `SQLITE_SCHEMA` + `schema()` and `create_schema()`, chosen by `sql.Db.dialect()`,
 2. `layer Records: flow.store.Store needs { sql.Db }` implementing all four operations; no `pg` or
