@@ -1,45 +1,67 @@
 namespace flow.store
 
 // A deliberately broken backend: it ignores compare-and-set and the bounds, which the suite must
-// catch. This keeps the conformance suite itself tested instead of merely run.
+// catch. This keeps the conformance suite itself tested instead of merely run. It is a layer, like
+// every backend, but it reuses the memory state and drops the two guarantees on purpose.
 
-priv struct Lax {
-    inner: Mem
-}
-
-priv fn Lax.new() -> Lax {
-    Lax { inner: Mem.new() }
-}
-
-impl Store for Lax {
-    fn get(mut s: Self, key: Key, max_bytes: u64) -> Option<Entry> fails { Error } {
-        s.inner.get(key, std.u64.MAX)?
+priv layer Lax(cells: view std.sync.Shared<std.sync.Mutex<MemState>>): Store {
+    fn get(key: Key, max_bytes: u64) -> Option<Entry> fails { Error } {
+        let _ = max_bytes
+        let hit: Option<Cell> = cells.with_mutex { m => m.cells.lookup(Key.path(key)) }
+        if hit is .Some(c) {
+            if c.live {
+                return .Some(Entry { revision: c.rev, bytes: c.bytes, audit: c.audit })
+            }
+        }
+        .None
     }
 
-    fn put(
-        mut s: Self,
-        key: Key,
-        move bytes: Vec<u8>,
-        audit: Audit,
-        expect: Expect,
-        max_bytes: u64,
-    ) -> u64 fails { Error } {
-        s.inner.put(key, move bytes, audit.clone(), .Any, std.u64.MAX)?
+    fn put(key: Key, move bytes: Vec<u8>, audit: Audit, expect: Expect, max_bytes: u64) -> u64 fails { Error } {
+        let _ = (max_bytes, expect)
+        let hit: Option<Cell> = cells.with_mutex { m => m.cells.lookup(Key.path(key)) }
+        let prev_rev: u64 = 0
+        if hit is .Some(c) {
+            prev_rev = c.rev
+        }
+        let next: u64 = prev_rev + 1
+        cells.with_mutex { mut m => m.cells.insert(Key.path(key), Cell { rev: next, bytes: bytes.clone(), audit: audit.clone(), live: true }) }
+        next
     }
 
-    fn delete(mut s: Self, key: Key, expect: Expect, audit: Audit) -> u64 fails { Error } {
-        s.inner.delete(key, .Any, audit.clone())?
+    fn delete(key: Key, expect: Expect, audit: Audit) -> u64 fails { Error } {
+        let _ = expect
+        let hit: Option<Cell> = cells.with_mutex { m => m.cells.lookup(Key.path(key)) }
+        if hit is .None {
+            fail Error.NotFound
+        }
+        let prev_rev: u64 = 0
+        if hit is .Some(c) {
+            prev_rev = c.rev
+        }
+        let next: u64 = prev_rev + 1
+        cells.with_mutex { mut m => m.cells.insert(Key.path(key), Cell { rev: next, bytes: [], audit: audit.clone(), live: false }) }
+        next
     }
 
-    fn list(mut s: Self, tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error } {
-        s.inner.list(tenant, prefix, limit)?
+    fn list(tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error } {
+        let owner: str = ""
+        owner.push(tenant)
+        owner.push("/")
+        let base: str = ""
+        base.push(owner)
+        base.push(prefix)
+        cells.with_mutex { mut m => list_locked(mut m, owner, base, limit) }
     }
 }
 
 test "the conformance suite catches a backend that ignores the contract" {
-    let fails: Vec<Failure> = check_store(mut Lax.new())
-    for f in fails {
-        dbg(f.clone())
+    let cells: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { Lax(cells) } {
+        let fails: Vec<Failure> = check_store()
+        for f in fails {
+            dbg(f.clone())
+        }
+        assert fails.len() > 0
     }
-    assert fails.len() > 0
 }

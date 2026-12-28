@@ -1,8 +1,15 @@
 namespace flow.store
 
-// The in-memory backend: the reference implementation of `Store`, used by tests and by any
-// process that wants durable runs without a database. It keeps a tombstone per deleted key so
-// revisions stay monotonic after a delete.
+// The in-memory backend as a service layer: `provide { Memory(cells) } { ... }`. It is the reference
+// implementation of `Store` and the one the tests use. `cells` is borrowed for the provide scope and
+// the caller owns it, so a scope releases it on every exit path:
+//
+//   let cells: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState.new())
+//   defer { std.sync.Shared.release_mutex(move cells) }
+//   provide { flow.store.Memory(cells) } { ... }
+//
+// The whole operation runs under one lock, so the compare-and-set precondition and the write are
+// atomic even with several threads sharing the same state.
 
 struct Cell {
     rev: u64
@@ -11,63 +18,47 @@ struct Cell {
     live: bool
 }
 
-/// An in-memory `Store`. Not thread-safe: a shared store lives behind the engine's own lock.
-pub struct Mem {
+/// The mutable state a `Memory` scope keeps. Create one per store.
+pub struct MemState {
     cells: Map<str, Cell>
 }
 
-pub fn Mem.new() -> Mem {
-    Mem { cells: Map.new() }
+pub fn MemState.new() -> MemState {
+    MemState { cells: Map.new() }
 }
 
-impl Store for Mem {
-    fn get(mut s: Self, key: Key, max_bytes: u64) -> Option<Entry> fails { Error } {
+pub layer Memory(cells: view std.sync.Shared<std.sync.Mutex<MemState>>): Store {
+    fn get(key: Key, max_bytes: u64) -> Option<Entry> fails { Error } {
         Key.check(key)?
-        let .Some(c) = s.cells.lookup(Key.path(key)) else { return .None }
-        if !c.live { return .None }
-        if c.bytes.len() > max_bytes {
-            fail Error.TooLarge { limit: max_bytes, actual: c.bytes.len() }
+        let hit: Option<Cell> = cells.with_mutex { m => m.cells.lookup(Key.path(key)) }
+        if hit is .Some(c) {
+            if !c.live {
+                return .None
+            }
+            if c.bytes.len() > max_bytes {
+                fail Error.TooLarge { limit: max_bytes, actual: c.bytes.len() }
+            }
+            return .Some(Entry { revision: c.rev, bytes: c.bytes, audit: c.audit })
         }
-        .Some(Entry { revision: c.rev, bytes: c.bytes, audit: c.audit })
+        .None
     }
 
-    fn put(
-        mut s: Self,
-        key: Key,
-        move bytes: Vec<u8>,
-        audit: Audit,
-        expect: Expect,
-        max_bytes: u64,
-    ) -> u64 fails { Error } {
+    fn put(key: Key, move bytes: Vec<u8>, audit: Audit, expect: Expect, max_bytes: u64) -> u64 fails { Error } {
         Key.check(key)?
         if bytes.len() > max_bytes {
             fail Error.TooLarge { limit: max_bytes, actual: bytes.len() }
         }
         let path: str = Key.path(key)
-        let prev_rev: u64 = 0
-        let live: bool = false
-        if s.cells.lookup(path.clone()) is .Some(c) {
-            prev_rev = c.rev
-            live = c.live
-        }
-        check_expect(expect, live, prev_rev)?
-        let next: u64 = prev_rev + 1
-        s.cells.insert(move path, Cell { rev: next, bytes, audit: audit.clone(), live: true })
-        next
+        cells.with_mutex { mut m => put_locked(mut m, path, bytes.view_of(), audit.clone(), expect)? }
     }
 
-    fn delete(mut s: Self, key: Key, expect: Expect, audit: Audit) -> u64 fails { Error } {
+    fn delete(key: Key, expect: Expect, audit: Audit) -> u64 fails { Error } {
         Key.check(key)?
         let path: str = Key.path(key)
-        let .Some(prev) = s.cells.lookup(path.clone()) else { fail Error.NotFound }
-        if !prev.live { fail Error.NotFound }
-        check_expect(expect, true, prev.rev)?
-        let next: u64 = prev.rev + 1
-        s.cells.insert(move path, Cell { rev: next, bytes: [], audit: audit.clone(), live: false })
-        next
+        cells.with_mutex { mut m => delete_locked(mut m, path, expect, audit.clone())? }
     }
 
-    fn list(mut s: Self, tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error } {
+    fn list(tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error } {
         check_tenant(tenant)?
         let owner: str = ""
         owner.push(tenant)
@@ -75,25 +66,56 @@ impl Store for Mem {
         let base: str = ""
         base.push(owner)
         base.push(prefix)
-        let names: Vec<str> = []
-        for name in s.cells.keys_view() {
-            if name.starts_with(base) {
-                names.push(name.clone())
-            }
+        cells.with_mutex { mut m => list_locked(mut m, owner, base, limit) }
+    }
+}
+
+priv fn put_locked(mut m: MemState, path: str, bytes: [u8], audit: Audit, expect: Expect) -> u64 fails { Error } {
+    let prev_rev: u64 = 0
+    let live: bool = false
+    if m.cells.lookup(path.clone()) is .Some(c) {
+        prev_rev = c.rev
+        live = c.live
+    }
+    check_expect(expect, live, prev_rev)?
+    let next: u64 = prev_rev + 1
+    m.cells.insert(path.clone(), Cell { rev: next, bytes: std.slice.to_vec(bytes), audit: audit.clone(), live: true })
+    next
+}
+
+priv fn delete_locked(mut m: MemState, path: str, expect: Expect, audit: Audit) -> u64 fails { Error } {
+    let .Some(prev) = m.cells.lookup(path.clone()) else { fail Error.NotFound }
+    if !prev.live {
+        fail Error.NotFound
+    }
+    check_expect(expect, true, prev.rev)?
+    let next: u64 = prev.rev + 1
+    m.cells.insert(path.clone(), Cell { rev: next, bytes: [], audit: audit.clone(), live: false })
+    next
+}
+
+priv fn list_locked(mut m: MemState, owner: str, base: str, limit: u64) -> Vec<Summary> {
+    let names: Vec<str> = []
+    for name in m.cells.keys_view() {
+        if name.starts_with(base) {
+            names.push(name.clone())
         }
-        names.sort()
-        let out: Vec<Summary> = []
-        for name in move names {
-            if out.len() >= limit { break }
-            let rel: str = ""
-            rel.push(name[owner.len()..])
-            let .Some(c) = s.cells.lookup(name) else { continue }
+    }
+    names.sort()
+    let out: Vec<Summary> = []
+    for name in move names {
+        if out.len() >= limit {
+            break
+        }
+        let rel: str = ""
+        rel.push(name[owner.len()..])
+        if m.cells.lookup(name) is .Some(c) {
             if c.live {
                 out.push(Summary { name: move rel, revision: c.rev, len: c.bytes.len() })
             }
         }
-        out
     }
+    out
 }
 
 priv fn check_expect(expect: Expect, live: bool, rev: u64) fails { Error } {
@@ -102,7 +124,9 @@ priv fn check_expect(expect: Expect, live: bool, rev: u64) fails { Error } {
             .Any => {}
             .Missing => fail Error.Conflict { expected: expect, actual: .Some(rev) }
             .Revision { rev: want } => {
-                if want != rev { fail Error.Conflict { expected: expect, actual: .Some(rev) } }
+                if want != rev {
+                    fail Error.Conflict { expected: expect, actual: .Some(rev) }
+                }
             }
         }
     } else {

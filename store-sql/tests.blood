@@ -1,0 +1,36 @@
+namespace flow.store.sql
+
+// The conformance suite runs against an in-memory SQLite database through the same `Store` layer a
+// Postgres pool would drive: only the `Db` provider changes.
+
+test "the sql layer satisfies the store contract" {
+    provide { std.sys.Host, sql.sqlite.Memory, Records } {
+        create_schema()?
+        let fails: Vec<flow.store.Failure> = flow.store.check_store()
+        for f in fails {
+            dbg(f.clone())
+        }
+        assert fails.len() == 0
+    }
+}
+
+test "the sql layer reports inserts, revisions and deletes" {
+    provide { std.sys.Host, sql.sqlite.Memory, Records } {
+        create_schema()?
+        let k: flow.store.Key = flow.store.Key.new("t1", "steps/run-1/a")
+        let audit: flow.store.Audit = flow.store.Audit.new("w1", 100, "enqueued")
+        assert flow.store.Store.put(k, std.bytes.of_str("body"), audit, .Missing, 1024)? == 1
+        if flow.store.Store.get(k, 1024)? is .Some(e) {
+            assert e.revision == 1
+            assert e.bytes.len() == 4
+            assert e.audit.actor == "w1"
+            assert e.audit.at == 100
+        } else {
+            assert false
+        }
+        let del: flow.store.Audit = flow.store.Audit.new("w1", 110, "deleted")
+        assert flow.store.Store.delete(k, .Revision { rev: 1 }, del)? == 2
+        assert flow.store.Store.get(k, 1024)? is .None
+        assert flow.store.Store.put(k, std.bytes.of_str("again"), audit, .Missing, 1024)? == 3
+    }
+}

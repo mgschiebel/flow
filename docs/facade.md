@@ -1,8 +1,8 @@
 # Facade capabilities: `Store` must become a service (proposed)
 
-*Proposed December 28, 2026, Blood `0.0.25`. This is a **contract change request**; nothing below is
-implemented. Everything was verified in scratch packages (`/tmp/opencode/{effprobe,sqlprobe}`) and
-in the repo's own tests.*
+*Proposed December 28, 2026, Blood `0.0.25`. **Approved and implemented in 0.5.0.** The section
+"Decision needed" below is kept as the record of what was asked and answered; the shipped shape is
+the one described above it.*
 
 ## The blocker
 
@@ -121,13 +121,13 @@ idempotency/timer/audit semantics and every ordering guarantee stay as they are.
   storage, and the adapter would still be a service layer in our code, so the complexity does not
   go away.
 
-## Decision needed
+## Decision (December 28, 2026)
 
-1. Approve converting `Store` (and the `check_store` suite) to a service + layers, released as
-   **0.5.0** (breaking; no consumer has shipped yet).
-2. Approve the memory backend keeping a `Shared<Mutex<MemState>>` (a `defer` in each scope), or ask
-   for a different memory story (for example a `provide`-scoped session value).
+1. Approved: `Store` and `check_store` became a service + layers in **0.5.0** (breaking; no consumer
+   shipped).
+2. Approved: the memory backend keeps a `Shared<Mutex<MemState>>` with a `defer` per scope.
+3. Approved: `run_worker` keeps its pure `Claimed -> Verdict` handler for testability and replay.
 
-Once approved I can do the conversion, keep all 67 tests green (they move to `provide` scopes), and
-then build the SQL/Postgres layer on top, with `check_store` running against `sql.sqlite` in local CI
-and against a real Postgres when one is available.
+What shipped: 67 tests green in `provide` scopes, the core package declares `caps: []`, and
+`store-sql/` provides `flow.store.sql.Records` over `sql.Db`, passing `check_store` against
+in-memory SQLite in local CI. See `docs/postgres.md` for the Postgres mapping.

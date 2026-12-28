@@ -137,29 +137,28 @@ pub enum Verdict {
 }
 
 /// Adds one step to a run in `Pending`, ready to be claimed at `now`. Audits "enqueued".
-pub fn enqueue<B: flow.store.Store>(
-    mut s: B,
+pub fn enqueue(
     tenant: str,
     t: Target,
     actor: str,
     now: u64,
-) -> Enqueued fails { flow.store.Error } {
+) -> Enqueued needs { flow.store.Store } fails { flow.store.Error } {
     let k: flow.store.Key = step_key(tenant, t.run, t.step)?
     // The timer is armed first and is idempotent, so a crash between the two writes cannot leave a
     // Pending step with nothing to discover it, and a retried `enqueue` re-arms a lost timer.
-    let _ = arm(mut s, tenant, t, now, actor, "ready")?
+    let _ = arm(tenant, t, now, actor, "ready")?
     let rec: Step = Step { run: t.run.clone(), id: t.step.clone(), state: .Pending, owner: "" }
     let rev: Option<u64> = try {
-        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "enqueued"), .Missing, MAX_BYTES)?)
+        .Some(flow.store.Store.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "enqueued"), .Missing, MAX_BYTES)?)
     } catch {
         flow.store.Error.Conflict { .. } => .None,
         _ => ?,
     }
     if rev is .Some(revision) {
-        let _ = record(mut s, tenant, t.run, now, actor, "enqueued", t.step.clone())?
+        let _ = record(tenant, t.run, now, actor, "enqueued", t.step)?
         return .Added { revision }
     }
-    if revision_of(mut s, tenant, t)? is .Some(revision) {
+    if revision_of(tenant, t)? is .Some(revision) {
         return .Already { revision }
     }
     .Raced
@@ -168,20 +167,19 @@ pub fn enqueue<B: flow.store.Store>(
 /// Claims at most one due step: consumes a due timer, takes the lease and moves the step into
 /// `Running` (or recovers a `Running` step whose lease expired). Arms the lease-expiry timer and
 /// audits "claimed".
-pub fn claim_next<B: flow.store.Store>(
-    mut s: B,
+pub fn claim_next(
     tenant: str,
     worker: str,
     now: u64,
     ttl: u64,
-) -> Look fails { flow.store.Error } {
-    let due: Vec<flow.timer.Due> = flow.timer.due(mut s, tenant, now, 1)?
+) -> Look needs { flow.store.Store } fails { flow.store.Error } {
+    let due: Vec<flow.timer.Due> = flow.timer.due(tenant, now, 1)?
     if due.len() == 0 {
         return .Idle
     }
     let .Some(t) = due.get_cloned(0) else { return .Idle }
     let parts: Vec<str> = t.timer.id.split("/")
-    if !(flow.timer.take(mut s, t, flow.store.Audit.new(worker, now, "timer-fired"))?) {
+    if !(flow.timer.take(t, flow.store.Audit.new(worker, now, "timer-fired"))?) {
         return .Raced
     }
     if parts.len() != 2 {
@@ -190,7 +188,7 @@ pub fn claim_next<B: flow.store.Store>(
     let run: str = parts[0].clone()
     let step: str = parts[1].clone()
     let k: flow.store.Key = step_key(tenant, run, step)?
-    let .Some(entry) = s.get(k.clone(), MAX_BYTES)? else { return .Skipped }
+    let .Some(entry) = flow.store.Store.get(k, MAX_BYTES)? else { return .Skipped }
     let cur: Step = flow.record.decode<Step>(entry.bytes, "step")?
     let target: Option<flow.run.State> = match cur.state {
         .Pending => .Some(.Running { attempt: 1 }),
@@ -198,7 +196,7 @@ pub fn claim_next<B: flow.store.Store>(
             if not_before <= now {
                 .Some(.Running { attempt })
             } else {
-                let _ = arm(mut s, tenant, Target { run: run.clone(), step: step.clone() }, not_before, worker, "retry-wait")?
+                let _ = arm(tenant, Target { run: run.clone(), step: step.clone() }, not_before, worker, "retry-wait")?
                 .None
             }
         }
@@ -207,10 +205,10 @@ pub fn claim_next<B: flow.store.Store>(
     }
     let .Some(state) = target else { return .Skipped }
     let lk: flow.store.Key = lease_key(tenant, run, step)?
-    let taken: flow.lease.Claim = flow.lease.claim(mut s, lk, worker, now, ttl)?
+    let taken: flow.lease.Claim = flow.lease.claim(lk, worker, now, ttl)?
     let held: flow.lease.Held = match taken {
         .Busy { lease } => {
-            let _ = arm(mut s, tenant, Target { run: run.clone(), step: step.clone() }, lease.expires_at, worker, "lease-busy")?
+            let _ = arm(tenant, Target { run: run.clone(), step: step.clone() }, lease.expires_at, worker, "lease-busy")?
             return .Skipped
         }
         .Acquired { lease, revision } => flow.lease.Held { lease, revision },
@@ -218,90 +216,85 @@ pub fn claim_next<B: flow.store.Store>(
     }
     let rec: Step = Step { run: run.clone(), id: step.clone(), state: state.clone(), owner: worker.clone() }
     let rev: Option<u64> = try {
-        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(worker, now, "claimed"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+        .Some(flow.store.Store.put(k, flow.record.encode(rec), flow.store.Audit.new(worker, now, "claimed"), .Revision { rev: entry.revision }, MAX_BYTES)?)
     } catch {
         flow.store.Error.Conflict { .. } => .None,
         _ => ?,
     }
     if rev is .Some(revision) {
-        let _ = arm(mut s, tenant, Target { run: run.clone(), step: step.clone() }, std.u64.saturating_add(now, ttl), worker, "lease-expiry")?
-        let _ = record(mut s, tenant, run, now, worker, "claimed", step.clone())?
+        let _ = arm(tenant, Target { run: run.clone(), step: step.clone() }, std.u64.saturating_add(now, ttl), worker, "lease-expiry")?
+        let _ = record(tenant, run, now, worker, "claimed", step)?
         return .Ours(Claimed { run, step, state, revision, held })
     }
-    let _ = flow.lease.release(mut s, lk, held, now)?
+    let _ = flow.lease.release(lk, held, now)?
     .Raced
 }
 
 /// Extends the lease held by a claimed step. No audit event: heartbeats are frequent, and the
 /// step's store audit metadata already moves with them.
-pub fn heartbeat<B: flow.store.Store>(
-    mut s: B,
+pub fn heartbeat(
     tenant: str,
     c: Claimed,
     now: u64,
     ttl: u64,
-) -> Option<flow.lease.Held> fails { flow.store.Error } {
+) -> Option<flow.lease.Held> needs { flow.store.Store } fails { flow.store.Error } {
     let lk: flow.store.Key = lease_key(tenant, c.run, c.step)?
-    flow.lease.renew(mut s, lk, c.held, now, ttl)?
+    flow.lease.renew(lk, c.held, now, ttl)?
 }
 
 /// Moves the step to `Completed`. `false` means the token is stale: the lease or the step moved on.
-pub fn complete<B: flow.store.Store>(mut s: B, tenant: str, c: Claimed, now: u64) -> bool fails { flow.store.Error } {
-    advance(mut s, tenant, c, .Succeed, now, "completed", c.step.clone())?
+pub fn complete(tenant: str, c: Claimed, now: u64) -> bool needs { flow.store.Store } fails { flow.store.Error } {
+    advance(tenant, c, .Succeed, now, "completed", c.step)?
 }
 
 /// Moves the step to `Failed`; the reason goes into the trail. Never retried afterwards.
-pub fn failed<B: flow.store.Store>(
-    mut s: B,
+pub fn failed(
     tenant: str,
     c: Claimed,
     reason: str,
     now: u64,
-) -> bool fails { flow.store.Error } {
-    advance(mut s, tenant, c, .Fail { reason: reason.clone() }, now, "failed", reason.clone())?
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
+    advance(tenant, c, .Fail { reason: reason.clone() }, now, "failed", reason)?
 }
 
 /// Moves the step to `Retry` with the backoff policy's `not_before`, and arms the retry timer.
-pub fn retry<B: flow.store.Store>(
-    mut s: B,
+pub fn retry(
     tenant: str,
     c: Claimed,
     reason: str,
     now: u64,
     policy: flow.retry.Policy,
-) -> bool fails { flow.store.Error } {
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
     let at: u64 = policy.not_before(attempt_of(c.state), now)
     // Armed first: if the transition loses the step to a takeover, the stray timer only makes the
     // next pass look at the step, and a crash cannot lose the retry.
-    let _ = arm(mut s, tenant, Target { run: c.run.clone(), step: c.step.clone() }, at, c.held.lease.holder, "retry-due")?
-    advance(mut s, tenant, c, .Retry { not_before: at }, now, "retried", reason.clone())?
+    let _ = arm(tenant, Target { run: c.run.clone(), step: c.step.clone() }, at, c.held.lease.holder, "retry-due")?
+    advance(tenant, c, .Retry { not_before: at }, now, "retried", reason)?
 }
 
 /// Parks the step for a human answer. No timer is armed: only `resume` makes it claimable again.
-pub fn suspend<B: flow.store.Store>(
-    mut s: B,
+pub fn suspend(
     tenant: str,
     c: Claimed,
     prompt: str,
     now: u64,
-) -> bool fails { flow.store.Error } {
-    advance(mut s, tenant, c, .Suspend, now, "waiting-human", prompt.clone())?
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
+    advance(tenant, c, .Suspend, now, "waiting-human", prompt)?
 }
 
 /// The human answered: moves a `WaitingHuman` step back to `Running` on the same attempt and makes
 /// it claimable at `now`. `false` when the step is not waiting for a human.
-pub fn resume<B: flow.store.Store>(
-    mut s: B,
+pub fn resume(
     tenant: str,
     t: Target,
     actor: str,
     now: u64,
-) -> bool fails { flow.store.Error } {
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
     let k: flow.store.Key = step_key(tenant, t.run, t.step)?
-    let .Some(entry) = s.get(k.clone(), MAX_BYTES)? else { return false }
+    let .Some(entry) = flow.store.Store.get(k, MAX_BYTES)? else { return false }
     let cur: Step = flow.record.decode<Step>(entry.bytes, "step")?
     // Armed before the transition, so the human's answer is never lost to a crash.
-    let _ = arm(mut s, tenant, t, now, actor, "ready-after-resume")?
+    let _ = arm(tenant, t, now, actor, "ready-after-resume")?
     let next: flow.run.State = try {
         flow.run.State.apply(cur.state, .Resume)?
     } catch {
@@ -309,7 +302,7 @@ pub fn resume<B: flow.store.Store>(
     }
     let rec: Step = Step { run: cur.run.clone(), id: cur.id.clone(), state: next, owner: "" }
     let rev: Option<u64> = try {
-        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "resumed"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+        .Some(flow.store.Store.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "resumed"), .Revision { rev: entry.revision }, MAX_BYTES)?)
     } catch {
         flow.store.Error.Conflict { .. } => .None,
         _ => ?,
@@ -317,7 +310,7 @@ pub fn resume<B: flow.store.Store>(
     if rev is .None {
         return false
     }
-    let _ = record(mut s, tenant, t.run, now, actor, "resumed", t.step.clone())?
+    let _ = record(tenant, t.run, now, actor, "resumed", t.step)?
     true
 }
 
@@ -325,39 +318,38 @@ pub fn resume<B: flow.store.Store>(
 /// applies what `handle` decides. `now` is fixed for the whole pass, so a pass is replayable; a
 /// retry it schedules is due only on a later pass with a later clock. Returns how many steps were
 /// handled.
-pub fn run_worker<B: flow.store.Store>(
-    mut s: B,
+pub fn run_worker(
     tenant: str,
     worker: str,
     now: u64,
     ttl: u64,
     max_steps: u64,
     handle: Claimed -> Verdict,
-) -> u64 fails { flow.store.Error } {
+) -> u64 needs { flow.store.Store } fails { flow.store.Error } {
     let policy: flow.retry.Policy = flow.retry.Policy.default()
     let done: u64 = 0
     let races: u64 = 0
     while done < max_steps {
-        let look: Look = claim_next(mut s, tenant, worker, now, ttl)?
+        let look: Look = claim_next(tenant, worker, now, ttl)?
         match look {
             .Ours(c) => {
                 // One idempotency record per claim: a duplicate delivery of this claim is answered
                 // from the record instead of applying the work twice.
                 let wk: flow.store.Key = work_key(tenant, c.run, c.step, c.held.lease.epoch)?
-                match flow.idem.begin(mut s, wk, worker, now)? {
+                match flow.idem.begin(wk, worker, now)? {
                     .Began { revision } => {
                         let verdict: Verdict = handle(c)
                         let ok: bool = match verdict {
                             .Complete => {
-                                let landed: bool = complete(mut s, tenant, c, now)?
+                                let landed: bool = complete(tenant, c, now)?
                                 if landed {
-                                    let _ = flow.idem.finish(mut s, wk, revision, worker, now)?
+                                    let _ = flow.idem.finish(wk, revision, worker, now)?
                                 }
                                 landed
                             }
-                            .Fail { reason } => failed(mut s, tenant, c, reason, now)?,
-                            .Retry { reason } => retry(mut s, tenant, c, reason, now, policy)?,
-                            .Suspend { prompt } => suspend(mut s, tenant, c, prompt, now)?,
+                            .Fail { reason } => failed(tenant, c, reason, now)?,
+                            .Retry { reason } => retry(tenant, c, reason, now, policy)?,
+                            .Suspend { prompt } => suspend(tenant, c, prompt, now)?,
                         }
                         if ok {
                             done += 1
@@ -366,7 +358,7 @@ pub fn run_worker<B: flow.store.Store>(
                     .Done => {
                         // The work for this claim already landed: finish the step without running
                         // the handler again.
-                        if complete(mut s, tenant, c, now)? {
+                        if complete(tenant, c, now)? {
                             done += 1
                         }
                     }
@@ -396,16 +388,15 @@ pub fn run_worker<B: flow.store.Store>(
 
 /// Cancels a step that has not finished, whether or not a worker holds it: the worker's token is
 /// fenced out by the revision bump. `false` when the step is already terminal or does not exist.
-pub fn cancel<B: flow.store.Store>(
-    mut s: B,
+pub fn cancel(
     tenant: str,
     t: Target,
     reason: str,
     actor: str,
     now: u64,
-) -> bool fails { flow.store.Error } {
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
     let k: flow.store.Key = step_key(tenant, t.run, t.step)?
-    let .Some(entry) = s.get(k.clone(), MAX_BYTES)? else { return false }
+    let .Some(entry) = flow.store.Store.get(k, MAX_BYTES)? else { return false }
     let cur: Step = flow.record.decode<Step>(entry.bytes, "step")?
     let next: flow.run.State = try {
         flow.run.State.apply(cur.state, .Cancel { reason: reason.clone() })?
@@ -414,7 +405,7 @@ pub fn cancel<B: flow.store.Store>(
     }
     let rec: Step = Step { run: cur.run.clone(), id: cur.id.clone(), state: next, owner: "" }
     let rev: Option<u64> = try {
-        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "cancelled"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+        .Some(flow.store.Store.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "cancelled"), .Revision { rev: entry.revision }, MAX_BYTES)?)
     } catch {
         flow.store.Error.Conflict { .. } => .None,
         _ => ?,
@@ -422,22 +413,21 @@ pub fn cancel<B: flow.store.Store>(
     if rev is .None {
         return false
     }
-    let _ = record(mut s, tenant, t.run, now, actor, "cancelled", reason.clone())?
+    let _ = record(tenant, t.run, now, actor, "cancelled", reason)?
     true
 }
 
 /// Aggregates a run's steps under a join policy, reading at most `limit` step records.
-pub fn progress<B: flow.store.Store>(
-    mut s: B,
+pub fn progress(
     tenant: str,
     run: str,
     join: flow.run.Join,
     limit: u64,
-) -> Progress fails { flow.store.Error } {
+) -> Progress needs { flow.store.Store } fails { flow.store.Error } {
     let prefix: str = "steps/"
     prefix.push(run)
     prefix.push("/")
-    let items: Vec<flow.store.Summary> = s.list(tenant, prefix, std.u64.saturating_add(limit, 1))?
+    let items: Vec<flow.store.Summary> = flow.store.Store.list(tenant, prefix, std.u64.saturating_add(limit, 1))?
     let truncated: bool = items.len() > limit
     let n: u64 = if truncated { limit } else { items.len() }
     let states: Vec<flow.run.State> = []
@@ -447,7 +437,7 @@ pub fn progress<B: flow.store.Store>(
             break
         }
         let k: flow.store.Key = flow.store.Key.new(tenant, item.name)
-        if s.get(k, MAX_BYTES)? is .Some(e) {
+        if flow.store.Store.get(k, MAX_BYTES)? is .Some(e) {
             let rec: Step = flow.record.decode<Step>(e.bytes, "step")?
             states.push(rec.state)
         }
@@ -514,9 +504,9 @@ pub fn work_key(tenant: str, run: str, step: str, epoch: u64) -> flow.store.Key 
 }
 
 /// The step record, if any. Useful for a reconciler and for callers that want the state only.
-pub fn read_step<B: flow.store.Store>(mut s: B, tenant: str, run: str, step: str) -> Option<Step> fails { flow.store.Error } {
+pub fn read_step(tenant: str, run: str, step: str) -> Option<Step> needs { flow.store.Store } fails { flow.store.Error } {
     let k: flow.store.Key = step_key(tenant, run, step)?
-    let .Some(e) = s.get(k, MAX_BYTES)? else { return .None }
+    let .Some(e) = flow.store.Store.get(k, MAX_BYTES)? else { return .None }
     .Some(flow.record.decode<Step>(e.bytes, "step")?)
 }
 
@@ -568,15 +558,14 @@ priv fn check_segment(v: str) fails { flow.store.Error } {
 
 /// One transition: apply the event to the token's state, compare-and-set the step record, release
 /// the lease, audit. `false` when the token is stale (another worker moved the step).
-priv fn advance<B: flow.store.Store>(
-    mut s: B,
+priv fn advance(
     tenant: str,
     c: Claimed,
     ev: flow.run.Event,
     now: u64,
     kind: str,
     detail: str,
-) -> bool fails { flow.store.Error } {
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
     let next: flow.run.State = try {
         flow.run.State.apply(c.state, ev)?
     } catch {
@@ -585,7 +574,7 @@ priv fn advance<B: flow.store.Store>(
     let k: flow.store.Key = step_key(tenant, c.run, c.step)?
     let rec: Step = Step { run: c.run.clone(), id: c.step.clone(), state: next, owner: "" }
     let rev: Option<u64> = try {
-        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(c.held.lease.holder, now, kind), .Revision { rev: c.revision }, MAX_BYTES)?)
+        .Some(flow.store.Store.put(k, flow.record.encode(rec), flow.store.Audit.new(c.held.lease.holder, now, kind), .Revision { rev: c.revision }, MAX_BYTES)?)
     } catch {
         flow.store.Error.Conflict { .. } => .None,
         _ => ?,
@@ -596,33 +585,31 @@ priv fn advance<B: flow.store.Store>(
         return false
     }
     let lk: flow.store.Key = lease_key(tenant, c.run, c.step)?
-    let _ = flow.lease.release(mut s, lk, c.held, now)?
-    let _ = record(mut s, tenant, c.run, now, c.held.lease.holder, kind, detail)?
+    let _ = flow.lease.release(lk, c.held, now)?
+    let _ = record(tenant, c.run, now, c.held.lease.holder, kind, detail)?
     true
 }
 
-priv fn arm<B: flow.store.Store>(
-    mut s: B,
+priv fn arm(
     tenant: str,
     t: Target,
     at: u64,
     actor: str,
     reason: str,
-) -> Option<u64> fails { flow.store.Error } {
+) -> Option<u64> needs { flow.store.Store } fails { flow.store.Error } {
     let id: str = ""
     id.push(t.run)
     id.push("/")
     id.push(t.step)
-    flow.timer.arm(mut s, tenant, flow.timer.Timer { id, at, payload: "" }, flow.store.Audit.new(actor, at, reason))?
+    flow.timer.arm(tenant, flow.timer.Timer { id, at, payload: "" }, flow.store.Audit.new(actor, at, reason))?
 }
 
-priv fn revision_of<B: flow.store.Store>(
-    mut s: B,
+priv fn revision_of(
     tenant: str,
     t: Target,
-) -> Option<u64> fails { flow.store.Error } {
+) -> Option<u64> needs { flow.store.Store } fails { flow.store.Error } {
     let k: flow.store.Key = step_key(tenant, t.run, t.step)?
-    if s.get(k, MAX_BYTES)? is .Some(e) { .Some(e.revision) } else { .None }
+    if flow.store.Store.get(k, MAX_BYTES)? is .Some(e) { .Some(e.revision) } else { .None }
 }
 
 priv fn attempt_of(s: flow.run.State) -> u32 {
@@ -636,34 +623,33 @@ priv fn attempt_of(s: flow.run.State) -> u32 {
 
 /// Appends one audit event, bumping the run's sequence under compare-and-set. `false` when the
 /// sequence kept losing (`record` never invents an order it could not observe).
-priv fn record<B: flow.store.Store>(
-    mut s: B,
+priv fn record(
     tenant: str,
     run: str,
     at: u64,
     actor: str,
     kind: str,
     detail: str,
-) -> bool fails { flow.store.Error } {
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
     let rk: flow.store.Key = run_key(tenant, run)?
-    let _ = ensure_run(mut s, rk.clone(), run, at, actor)?
+    let _ = ensure_run(rk, run, at, actor)?
     let tries: u32 = 0
     while tries < 3 {
         let read_key: flow.store.Key = run_key(tenant, run)?
-        let .Some(entry) = s.get(read_key, MAX_BYTES)? else { return false }
+        let .Some(entry) = flow.store.Store.get(read_key, MAX_BYTES)? else { return false }
         let cur: Run = flow.record.decode<Run>(entry.bytes, "run")?
         let seq: u64 = std.u64.saturating_add(cur.seq, 1)
         let next: Run = Run { run: run.clone(), seq, created_at: cur.created_at, updated_at: at }
         let write_key: flow.store.Key = run_key(tenant, run)?
         let bumped: Option<u64> = try {
-            .Some(s.put(write_key, flow.record.encode(next), flow.store.Audit.new(actor, at, "audit-seq"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+            .Some(flow.store.Store.put(write_key, flow.record.encode(next), flow.store.Audit.new(actor, at, "audit-seq"), .Revision { rev: entry.revision }, MAX_BYTES)?)
         } catch {
             flow.store.Error.Conflict { .. } => .None,
             _ => ?,
         }
         if bumped is .Some(_) {
             let ev: flow.audit.Event = flow.audit.Event { seq, at, actor: actor.clone(), kind: kind.clone(), detail: detail.clone() }
-            let _ = flow.audit.append(mut s, tenant, run, ev)?
+            let _ = flow.audit.append(tenant, run, ev)?
             return true
         }
         tries += 1
@@ -671,19 +657,18 @@ priv fn record<B: flow.store.Store>(
     false
 }
 
-priv fn ensure_run<B: flow.store.Store>(
-    mut s: B,
+priv fn ensure_run(
     rk: flow.store.Key,
     run: str,
     at: u64,
     actor: str,
-) -> bool fails { flow.store.Error } {
-    if s.get(rk.clone(), MAX_BYTES)? is .Some(_) {
+) -> bool needs { flow.store.Store } fails { flow.store.Error } {
+    if flow.store.Store.get(rk, MAX_BYTES)? is .Some(_) {
         return true
     }
     let rec: Run = Run { run: run.clone(), seq: 0, created_at: at, updated_at: at }
     try {
-        let _ = s.put(rk, flow.record.encode(rec), flow.store.Audit.new(actor, at, "run-created"), .Missing, MAX_BYTES)?
+        let _ = flow.store.Store.put(rk, flow.record.encode(rec), flow.store.Audit.new(actor, at, "run-created"), .Missing, MAX_BYTES)?
         true
     } catch {
         flow.store.Error.Conflict { .. } => true,

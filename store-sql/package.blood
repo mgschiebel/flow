@@ -1,0 +1,21 @@
+Package {
+    name: "flow.store.sql"
+    version: "0.1.0"
+    // The adapter holds only `sql.Db`; the provider (sql.pg or sql.sqlite) supplies it.
+    // `Clock` is required by the `sql` dependency edge, not by this package's own code.
+    caps: [.Clock, .Db]
+    test_caps: [.Clock, .Db, .Fs, .Stdio]
+    deps: [
+        Dep {
+            name: "flow"
+            source: .Git { url: "https://github.com/mgschiebel/flow.git", tag: "v0.5.0" }
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

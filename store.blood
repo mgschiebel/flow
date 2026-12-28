@@ -21,6 +21,10 @@ namespace flow.store
 //     Backends map the validated key grammar to their own layout and stay path-traversal safe.
 //   * Failures are normalized to `Error`. Provider errors never surface as their own types, so
 //     swapping a backend (filesystem, memory, PostgreSQL) cannot change caller code.
+//
+// The facade is a service, not a trait: Blood traits are strictly pure, so a backend that needs a
+// capability (a database, the filesystem) could never implement one. A backend supplies a `layer`
+// at the program root instead.
 
 /// Longest accepted key name, in bytes, including `/` separators.
 pub const MAX_NAME: u64 = 512
@@ -132,28 +136,23 @@ pub enum Error {
     Internal { reason: str },
 }
 
-/// The four operations every backend implements. Implementations must keep the contract above.
-pub trait Store {
+/// The four operations every backend provides, as a Blood service: a backend is a `layer` supplied
+/// with `provide { ... }` at the program root, because persistence needs capabilities (`sql.Db`,
+/// `std.sys.Fs`) and trait implementations cannot carry them. The contract above is unchanged.
+pub service Store {
     /// Reads one live record, failing `TooLarge` instead of truncating.
-    fn get(mut s: Self, key: Key, max_bytes: u64) -> Option<Entry> fails { Error };
+    fn get(key: Key, max_bytes: u64) -> Option<Entry> fails { Error };
 
     /// Atomically writes one record and returns its new revision.
-    fn put(
-        mut s: Self,
-        key: Key,
-        move bytes: Vec<u8>,
-        audit: Audit,
-        expect: Expect,
-        max_bytes: u64,
-    ) -> u64 fails { Error };
+    fn put(key: Key, move bytes: Vec<u8>, audit: Audit, expect: Expect, max_bytes: u64) -> u64 fails { Error };
 
     /// Atomically removes one record and returns the revision of the delete.
-    fn delete(mut s: Self, key: Key, expect: Expect, audit: Audit) -> u64 fails { Error };
+    fn delete(key: Key, expect: Expect, audit: Audit) -> u64 fails { Error };
 
     /// Lists live records of one tenant whose name starts with `prefix`, sorted by name, at most
     /// `limit` of them. Returned names are full key names (tenant-relative, prefix not stripped).
     /// `limit` of 0 returns nothing.
-    fn list(mut s: Self, tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error };
+    fn list(tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error };
 }
 
 priv fn check_tenant(t: str) fails { Error } {

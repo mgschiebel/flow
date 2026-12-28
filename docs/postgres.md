@@ -1,9 +1,9 @@
 # Postgres-backed `Store`: feasibility (Blood 0.0.25)
 
 *Investigated December 28, 2026 against the official packages fetched with `blood pkg add`, Blood
-`0.0.25`. Conclusion: the SQL layer is **feasible and typechecked**, but plugging it in needs the
-facade change proposed in [`facade.md`](facade.md): `Store` must become a service, because trait
-impls cannot carry the `.Db` capability. Nothing here is implemented yet.*
+`0.0.25`. **Implemented in 0.5.0**: `store-sql/` is `flow.store.sql`, the `Store` layer over
+`sql.Db`, and it passes `flow.store.check_store` against in-memory SQLite. A live Postgres server has
+not been exercised yet — that needs a database in local CI.*
 
 ## What ships in 0.0.25
 
@@ -126,12 +126,17 @@ Two scratch packages were used, and both pass `blood check`:
 - `/tmp/opencode/sqlprobe` — dep `sql` only; `Store`-shaped `put`/`get` over `sql.scalar_opt` and
   `sql.exec` with `needs { sql.Db }` and `fails { sql.Error }`. This is the shape to implement.
 
-## Proposed next step (needs a go-ahead)
+## What shipped
 
-Add `flow.store.sql` as a workspace member of this repo (or its own repo) implementing `Store` over
-`sql`, with:
-1. the table above and a `sql.Migration` for it,
-2. the five operations mapped as described,
-3. `check_store` run against a `sql.pg` pool in local CI (and against `sql.sqlite` for the embedded
-   case, if that backend is wanted too),
-4. no `pg`/`sql` type in any public signature, and `.Db` as the adapter's only capability.
+`store-sql/` is a separate package (`flow.store.sql`, pinned to the released core tag) with:
+
+1. `POSTGRES_SCHEMA` / `SQLITE_SCHEMA` + `schema()` and `create_schema()`, chosen by `sql.Db.dialect()`,
+2. `layer Records: flow.store.Store needs { sql.Db }` implementing all four operations; no `pg` or
+   `sql` type appears in any public signature,
+3. `check_store` green against `sql.sqlite.Memory` in `store-sql/tests.blood` (local CI), plus direct
+   revision/delete assertions,
+4. dialect notes learned the hard way: `sql` binds placeholders positionally on SQLite, so `$1..$n`
+   must ascend through the statement text — that is why every update sets before it filters.
+
+Still to do: run the suite against a real `sql.pg` pool (needs a Postgres in local CI), and decide
+whether the adapter gets its own repository once it has consumers.

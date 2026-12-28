@@ -18,26 +18,26 @@ pub struct Failure {
 
 /// Runs the whole contract against `s` and returns every violation. `s` must be empty and is
 /// mutable: the suite leaves records behind in tenant `check`.
-pub fn check_store<B: Store>(mut s: B) -> Vec<Failure> {
+pub fn check_store() -> Vec<Failure> needs { Store } {
     let out: Vec<Failure> = []
-    append(mut out, c_create(mut s))
-    append(mut out, c_compare_and_set(mut s))
-    append(mut out, c_delete(mut s))
-    append(mut out, c_tenants(mut s))
-    append(mut out, c_list(mut s))
-    append(mut out, c_keys(mut s))
+    append(mut out, c_create())
+    append(mut out, c_compare_and_set())
+    append(mut out, c_delete())
+    append(mut out, c_tenants())
+    append(mut out, c_list())
+    append(mut out, c_keys())
     out
 }
 
-priv fn c_create<B: Store>(mut s: B) -> Vec<Failure> {
+priv fn c_create() -> Vec<Failure> needs { Store } {
     let c: Case = Case.new("create")
     let k: Key = Key.new("check", "create/a")
-    if !(read(mut s, k, 1024) is .Miss) {
+    if !(read(k, 1024) is .Miss) {
         c.bad("absent read", "a missing key must read as absent")
     }
-    let rev: u64 = s.put(k, body("v1"), audit(1), .Any, 1024) ?? 0
+    let rev: u64 = flow.store.Store.put(k, body("v1"), audit(1), .Any, 1024) ?? 0
     c.want_u64("first write revision", 1, rev)
-    if read(mut s, k, 1024) is .Hit(e) {
+    if read(k, 1024) is .Hit(e) {
         c.want_u64("stored revision", 1, e.revision)
         c.want_body("stored body", "v1", e.bytes)
         c.want_str("stored actor", "check", e.audit.actor)
@@ -46,86 +46,86 @@ priv fn c_create<B: Store>(mut s: B) -> Vec<Failure> {
     } else {
         c.bad("stored read", "a written key must read back")
     }
-    let rev: u64 = s.put(k, body("v2-long"), audit(2), .Any, 1024) ?? 0
+    let rev: u64 = flow.store.Store.put(k, body("v2-long"), audit(2), .Any, 1024) ?? 0
     c.want_u64("second write revision", 2, rev)
-    if !(read(mut s, k, 7) is .Hit(_)) {
+    if !(read(k, 7) is .Hit(_)) {
         c.bad("read bound is inclusive", "a body of exactly max_bytes must read")
     }
-    match read(mut s, k, 3) {
+    match read(k, 3) {
         .Failed(_) => {}
         .Hit(_) => c.bad("bounded read", "a body longer than max_bytes was returned"),
         .Miss => c.bad("bounded read", "a body longer than max_bytes read as absent"),
     }
-    let rev: u64 = s.put(Key.new("check", "create/edge"), body("1234"), audit(3), .Any, 4) ?? 0
+    let rev: u64 = flow.store.Store.put(Key.new("check", "create/edge"), body("1234"), audit(3), .Any, 4) ?? 0
     c.want_u64("write bound is inclusive", 1, rev)
-    if oversized_gap(mut s, Key.new("check", "create/big"), 4) is .Some(why) {
+    if oversized_gap(Key.new("check", "create/big"), 4) is .Some(why) {
         c.bad("bounded write", why)
     }
-    if !(read(mut s, Key.new("check", "create/big"), 1024) is .Miss) {
+    if !(read(Key.new("check", "create/big"), 1024) is .Miss) {
         c.bad("bounded write is atomic", "a rejected write must leave no record")
     }
     c.done()
 }
 
-priv fn c_compare_and_set<B: Store>(mut s: B) -> Vec<Failure> {
+priv fn c_compare_and_set() -> Vec<Failure> needs { Store } {
     let c: Case = Case.new("compare-and-set")
     let k: Key = Key.new("check", "cas/a")
-    let rev: u64 = s.put(k, body("a"), audit(1), .Missing, 64) ?? 0
+    let rev: u64 = flow.store.Store.put(k, body("a"), audit(1), .Missing, 64) ?? 0
     c.want_u64("write when missing", 1, rev)
-    if conflict_gap(mut s, k, body("b"), .Missing) is .Some(why) {
+    if conflict_gap(k, body("b"), .Missing) is .Some(why) {
         c.bad("missing precondition", "a live record must reject Expect.Missing: $why")
     }
-    if rev_of(mut s, k, 64) != 1 {
+    if rev_of(k, 64) != 1 {
         c.bad("rejected write is atomic", "a conflict must not change the record")
     }
-    let rev: u64 = s.put(k, body("b"), audit(2), .Revision { rev: 1 }, 64) ?? 0
+    let rev: u64 = flow.store.Store.put(k, body("b"), audit(2), .Revision { rev: 1 }, 64) ?? 0
     c.want_u64("write at current revision", 2, rev)
-    if conflict_gap(mut s, k, body("c"), .Revision { rev: 1 }) is .Some(why) {
+    if conflict_gap(k, body("c"), .Revision { rev: 1 }) is .Some(why) {
         c.bad("stale precondition", "an old revision must reject the write: $why")
     }
-    if rev_of(mut s, k, 64) != 2 {
+    if rev_of(k, 64) != 2 {
         c.bad("stale write is atomic", "a stale write must not change the record")
     }
-    let rev: u64 = s.put(k, body("c"), audit(3), .Any, 64) ?? 0
+    let rev: u64 = flow.store.Store.put(k, body("c"), audit(3), .Any, 64) ?? 0
     c.want_u64("unconditional write", 3, rev)
-    if conflict_gap(mut s, k, body("d"), .Revision { rev: 9 }) is .Some(why) {
+    if conflict_gap(k, body("d"), .Revision { rev: 9 }) is .Some(why) {
         c.bad("future precondition", "a revision that never existed must reject: $why")
     }
     c.done()
 }
 
-priv fn c_delete<B: Store>(mut s: B) -> Vec<Failure> {
+priv fn c_delete() -> Vec<Failure> needs { Store } {
     let c: Case = Case.new("delete")
     let k: Key = Key.new("check", "delete/a")
-    let rev: u64 = s.put(k, body("a"), audit(1), .Missing, 64) ?? 0
-    if delete_gap(mut s, k, .Revision { rev: 9 }) is .Some(why) {
+    let rev: u64 = flow.store.Store.put(k, body("a"), audit(1), .Missing, 64) ?? 0
+    if delete_gap(k, .Revision { rev: 9 }) is .Some(why) {
         c.bad("stale delete", "an old revision must reject the delete: $why")
     }
-    let del: u64 = s.delete(k, .Revision { rev }, audit(3)) ?? 0
+    let del: u64 = flow.store.Store.delete(k, .Revision { rev }, audit(3)) ?? 0
     c.want_u64("delete revision", 2, del)
-    if !(read(mut s, k, 64) is .Miss) {
+    if !(read(k, 64) is .Miss) {
         c.bad("deleted read", "a deleted key must read as absent")
     }
-    if missing_gap(mut s, k) is .Some(why) {
+    if missing_gap(k) is .Some(why) {
         c.bad("delete twice", "deleting an absent key must fail NotFound: $why")
     }
-    let rev: u64 = s.put(k, body("b"), audit(4), .Missing, 64) ?? 0
+    let rev: u64 = flow.store.Store.put(k, body("b"), audit(4), .Missing, 64) ?? 0
     c.want_u64("revision after delete", 3, rev)
-    if conflict_gap(mut s, k, body("c"), .Revision { rev: 2 }) is .Some(why) {
+    if conflict_gap(k, body("c"), .Revision { rev: 2 }) is .Some(why) {
         c.bad("tombstone revision", "the revision of a delete must not be reusable: $why")
     }
     c.done()
 }
 
-priv fn c_tenants<B: Store>(mut s: B) -> Vec<Failure> {
+priv fn c_tenants() -> Vec<Failure> needs { Store } {
     let c: Case = Case.new("tenants")
     let left: Key = Key.new("check", "shared/a")
     let right: Key = Key.new("check2", "shared/a")
-    let _ = s.put(left, body("left"), audit(1), .Missing, 64) ?? 0
-    let _ = s.put(right, body("right"), audit(1), .Missing, 64) ?? 0
-    c.want_body("tenant a body", "left", read_body(mut s, left, 64))
-    c.want_body("tenant b body", "right", read_body(mut s, right, 64))
-    let items: Vec<Summary> = s.list("check", "shared/", 10) ?? []
+    let _ = flow.store.Store.put(left, body("left"), audit(1), .Missing, 64) ?? 0
+    let _ = flow.store.Store.put(right, body("right"), audit(1), .Missing, 64) ?? 0
+    c.want_body("tenant a body", "left", read_body(left, 64))
+    c.want_body("tenant b body", "right", read_body(right, 64))
+    let items: Vec<Summary> = flow.store.Store.list("check", "shared/", 10) ?? []
     c.want_u64("tenant list count", 1, items.len())
     if items.len() == 1 {
         c.want_str("tenant list name", "shared/a", items[0].name)
@@ -133,13 +133,13 @@ priv fn c_tenants<B: Store>(mut s: B) -> Vec<Failure> {
     c.done()
 }
 
-priv fn c_list<B: Store>(mut s: B) -> Vec<Failure> {
+priv fn c_list() -> Vec<Failure> needs { Store } {
     let c: Case = Case.new("list")
-    let _ = s.put(Key.new("check", "list/c"), body("3"), audit(1), .Missing, 64) ?? 0
-    let _ = s.put(Key.new("check", "list/a"), body("1"), audit(1), .Missing, 64) ?? 0
-    let _ = s.put(Key.new("check", "list/b"), body("22"), audit(1), .Missing, 64) ?? 0
-    let _ = s.put(Key.new("check", "other/b"), body("x"), audit(1), .Missing, 64) ?? 0
-    let all: Vec<Summary> = s.list("check", "list/", 10) ?? []
+    let _ = flow.store.Store.put(Key.new("check", "list/c"), body("3"), audit(1), .Missing, 64) ?? 0
+    let _ = flow.store.Store.put(Key.new("check", "list/a"), body("1"), audit(1), .Missing, 64) ?? 0
+    let _ = flow.store.Store.put(Key.new("check", "list/b"), body("22"), audit(1), .Missing, 64) ?? 0
+    let _ = flow.store.Store.put(Key.new("check", "other/b"), body("x"), audit(1), .Missing, 64) ?? 0
+    let all: Vec<Summary> = flow.store.Store.list("check", "list/", 10) ?? []
     c.want_u64("prefix count", 3, all.len())
     if all.len() == 3 {
         c.want_str("sorted first", "list/a", all[0].name)
@@ -148,16 +148,16 @@ priv fn c_list<B: Store>(mut s: B) -> Vec<Failure> {
         c.want_u64("summary length", 2, all[1].len)
         c.want_u64("summary revision", 1, all[1].revision)
     }
-    let capped: Vec<Summary> = s.list("check", "list/", 2) ?? []
+    let capped: Vec<Summary> = flow.store.Store.list("check", "list/", 2) ?? []
     c.want_u64("bounded list", 2, capped.len())
-    let none: Vec<Summary> = s.list("check", "list/", 0) ?? []
+    let none: Vec<Summary> = flow.store.Store.list("check", "list/", 0) ?? []
     c.want_u64("zero limit", 0, none.len())
-    let empty: Vec<Summary> = s.list("check", "missing/", 10) ?? []
+    let empty: Vec<Summary> = flow.store.Store.list("check", "missing/", 10) ?? []
     c.want_u64("empty prefix", 0, empty.len())
     c.done()
 }
 
-priv fn c_keys<B: Store>(mut s: B) -> Vec<Failure> {
+priv fn c_keys() -> Vec<Failure> needs { Store } {
     let c: Case = Case.new("keys")
     let bad: Vec<Key> = [
         Key.new("check", ""),
@@ -172,12 +172,12 @@ priv fn c_keys<B: Store>(mut s: B) -> Vec<Failure> {
         Key.new("check", "space in/key"),
     ]
     for k in bad {
-        if rejects_key(mut s, k) is .Some(why) {
+        if rejects_key(k) is .Some(why) {
             c.bad("malformed key", "a malformed key must fail Malformed before any I/O: $why")
         }
     }
     let long: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-    if rejects_key(mut s, Key.new("check", "list/$long")) is .Some(why) {
+    if rejects_key(Key.new("check", "list/$long")) is .Some(why) {
         c.bad("long segment", "a key segment longer than 128 bytes must fail Malformed: $why")
     }
     c.done()
@@ -190,27 +190,27 @@ enum Read {
     Failed(str),
 }
 
-priv fn read<B: Store>(mut s: B, k: Key, max_bytes: u64) -> Read {
+priv fn read(k: Key, max_bytes: u64) -> Read needs { Store } {
     try {
-        let got: Option<Entry> = s.get(k, max_bytes)?
+        let got: Option<Entry> = flow.store.Store.get(k, max_bytes)?
         if got is .Some(e) { .Hit(e) } else { .Miss }
     } catch {
         e => .Failed(std.text.show(e))
     }
 }
 
-priv fn read_body<B: Store>(mut s: B, k: Key, max_bytes: u64) -> Vec<u8> {
-    if read(mut s, k, max_bytes) is .Hit(e) { e.bytes } else { [] }
+priv fn read_body(k: Key, max_bytes: u64) -> Vec<u8> needs { Store } {
+    if read(k, max_bytes) is .Hit(e) { e.bytes } else { [] }
 }
 
-priv fn rev_of<B: Store>(mut s: B, k: Key, max_bytes: u64) -> u64 {
-    if read(mut s, k, max_bytes) is .Hit(e) { e.revision } else { 0 }
+priv fn rev_of(k: Key, max_bytes: u64) -> u64 needs { Store } {
+    if read(k, max_bytes) is .Hit(e) { e.revision } else { 0 }
 }
 
 /// None when the write is refused with `Conflict`, otherwise what went wrong.
-priv fn conflict_gap<B: Store>(mut s: B, k: Key, move bytes: Vec<u8>, expect: Expect) -> Option<str> {
+priv fn conflict_gap(k: Key, move bytes: Vec<u8>, expect: Expect) -> Option<str> needs { Store } {
     try {
-        let _ = s.put(k, move bytes, audit(9), expect, 4096)?
+        let _ = flow.store.Store.put(k, move bytes, audit(9), expect, 4096)?
         .Some("the write succeeded")
     } catch {
         Error.Conflict { .. } => .None,
@@ -219,9 +219,9 @@ priv fn conflict_gap<B: Store>(mut s: B, k: Key, move bytes: Vec<u8>, expect: Ex
 }
 
 /// None when the delete is refused with `Conflict`, otherwise what went wrong.
-priv fn delete_gap<B: Store>(mut s: B, k: Key, expect: Expect) -> Option<str> {
+priv fn delete_gap(k: Key, expect: Expect) -> Option<str> needs { Store } {
     try {
-        let _ = s.delete(k, expect, audit(9))?
+        let _ = flow.store.Store.delete(k, expect, audit(9))?
         .Some("the delete succeeded")
     } catch {
         Error.Conflict { .. } => .None,
@@ -230,9 +230,9 @@ priv fn delete_gap<B: Store>(mut s: B, k: Key, expect: Expect) -> Option<str> {
 }
 
 /// None when deleting an absent key fails `NotFound`, otherwise what went wrong.
-priv fn missing_gap<B: Store>(mut s: B, k: Key) -> Option<str> {
+priv fn missing_gap(k: Key) -> Option<str> needs { Store } {
     try {
-        let _ = s.delete(k, .Any, audit(9))?
+        let _ = flow.store.Store.delete(k, .Any, audit(9))?
         .Some("the delete succeeded")
     } catch {
         Error.NotFound => .None,
@@ -241,9 +241,9 @@ priv fn missing_gap<B: Store>(mut s: B, k: Key) -> Option<str> {
 }
 
 /// None when an oversized write fails `TooLarge`, otherwise what went wrong.
-priv fn oversized_gap<B: Store>(mut s: B, k: Key, max_bytes: u64) -> Option<str> {
+priv fn oversized_gap(k: Key, max_bytes: u64) -> Option<str> needs { Store } {
     try {
-        let _ = s.put(k, body("too long"), audit(9), .Any, max_bytes)?
+        let _ = flow.store.Store.put(k, body("too long"), audit(9), .Any, max_bytes)?
         .Some("the write succeeded")
     } catch {
         Error.TooLarge { .. } => .None,
@@ -252,9 +252,9 @@ priv fn oversized_gap<B: Store>(mut s: B, k: Key, max_bytes: u64) -> Option<str>
 }
 
 /// None when a malformed key fails `Malformed` before any I/O, otherwise what went wrong.
-priv fn rejects_key<B: Store>(mut s: B, k: Key) -> Option<str> {
+priv fn rejects_key(k: Key) -> Option<str> needs { Store } {
     try {
-        let _ = s.get(k, 64)?
+        let _ = flow.store.Store.get(k, 64)?
         .Some("the read succeeded")
     } catch {
         Error.Malformed { .. } => .None,

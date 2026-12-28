@@ -1,162 +1,192 @@
 namespace flow.lease
 
 test "claim takes a free lease" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    if claim(mut store, k, "w1", 1_000, 500)? is .Acquired { lease, revision } {
-        assert lease.holder == "w1"
-        assert lease.epoch == 1
-        assert lease.expires_at == 1_500
-        assert revision == 1
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        if claim(k, "w1", 1_000, 500)? is .Acquired { lease, revision } {
+            assert lease.holder == "w1"
+            assert lease.epoch == 1
+            assert lease.expires_at == 1_500
+            assert revision == 1
+        } else {
+            assert false
+        }
     }
 }
 
 test "a live lease is busy and reports its holder" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let _ = claim(mut store, k, "w1", 1_000, 500)?
-    if claim(mut store, k, "w2", 1_499, 500)? is .Busy { lease } {
-        assert lease.holder == "w1"
-        assert lease.epoch == 1
-        assert lease.expires_at == 1_500
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let _ = claim(k, "w1", 1_000, 500)?
+        if claim(k, "w2", 1_499, 500)? is .Busy { lease } {
+            assert lease.holder == "w1"
+            assert lease.epoch == 1
+            assert lease.expires_at == 1_500
+        } else {
+            assert false
+        }
     }
 }
 
 test "expiry is inclusive and stealing bumps the epoch" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let _ = claim(mut store, k, "w1", 1_000, 500)?
-    if claim(mut store, k, "w2", 1_500, 100)? is .Acquired { lease, revision } {
-        assert lease.holder == "w2"
-        assert lease.epoch == 2
-        assert lease.expires_at == 1_600
-        assert revision == 2
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let _ = claim(k, "w1", 1_000, 500)?
+        if claim(k, "w2", 1_500, 100)? is .Acquired { lease, revision } {
+            assert lease.holder == "w2"
+            assert lease.epoch == 2
+            assert lease.expires_at == 1_600
+            assert revision == 2
+        } else {
+            assert false
+        }
     }
 }
 
 test "renew keeps the epoch and moves expiry" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let first: Claim = claim(mut store, k, "w1", 1_000, 500)?
-    if first is .Acquired { lease, revision } {
-        let held: Held = Held { lease, revision }
-        if renew(mut store, k, held, 1_200, 800)? is .Some(next) {
-            assert next.lease.holder == "w1"
-            assert next.lease.epoch == 1
-            assert next.lease.expires_at == 2_000
-            assert next.revision == 2
-            if claim(mut store, k, "w2", 1_999, 100)? is .Busy { lease: other } {
-                assert other.holder == "w1"
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let first: Claim = claim(k, "w1", 1_000, 500)?
+        if first is .Acquired { lease, revision } {
+            let held: Held = Held { lease, revision }
+            if renew(k, held, 1_200, 800)? is .Some(next) {
+                assert next.lease.holder == "w1"
+                assert next.lease.epoch == 1
+                assert next.lease.expires_at == 2_000
+                assert next.revision == 2
+                if claim(k, "w2", 1_999, 100)? is .Busy { lease: other } {
+                    assert other.holder == "w1"
+                } else {
+                    assert false
+                }
             } else {
                 assert false
             }
         } else {
             assert false
         }
-    } else {
-        assert false
     }
 }
 
 test "a stale renew is lost after a steal" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let first: Claim = claim(mut store, k, "w1", 1_000, 500)?
-    if first is .Acquired { lease, revision } {
-        let held: Held = Held { lease, revision }
-        let _ = claim(mut store, k, "w2", 1_600, 500)?
-        assert renew(mut store, k, held, 1_700, 500)? is .None
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let first: Claim = claim(k, "w1", 1_000, 500)?
+        if first is .Acquired { lease, revision } {
+            let held: Held = Held { lease, revision }
+            let _ = claim(k, "w2", 1_600, 500)?
+            assert renew(k, held, 1_700, 500)? is .None
+        } else {
+            assert false
+        }
     }
 }
 
 test "renew after a release is lost" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let first: Claim = claim(mut store, k, "w1", 1_000, 500)?
-    if first is .Acquired { lease, revision } {
-        let held: Held = Held { lease, revision }
-        assert release(mut store, k, held, 1_100)?
-        assert renew(mut store, k, held, 1_200, 500)? is .None
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let first: Claim = claim(k, "w1", 1_000, 500)?
+        if first is .Acquired { lease, revision } {
+            let held: Held = Held { lease, revision }
+            assert release(k, held, 1_100)?
+            assert renew(k, held, 1_200, 500)? is .None
+        } else {
+            assert false
+        }
     }
 }
 
 test "release frees the lease and the next claim has a new epoch" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let first: Claim = claim(mut store, k, "w1", 1_000, 500)?
-    if first is .Acquired { lease, revision } {
-        let held: Held = Held { lease, revision }
-        assert release(mut store, k, held, 1_100)?
-        assert !(release(mut store, k, held, 1_200)?)
-        if claim(mut store, k, "w2", 1_100, 500)? is .Acquired { lease: next, revision: _ } {
-            assert next.holder == "w2"
-            assert next.epoch == 2
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let first: Claim = claim(k, "w1", 1_000, 500)?
+        if first is .Acquired { lease, revision } {
+            let held: Held = Held { lease, revision }
+            assert release(k, held, 1_100)?
+            assert !(release(k, held, 1_200)?)
+            if claim(k, "w2", 1_100, 500)? is .Acquired { lease: next, revision: _ } {
+                assert next.holder == "w2"
+                assert next.epoch == 2
+            } else {
+                assert false
+            }
         } else {
             assert false
         }
-    } else {
-        assert false
     }
 }
 
 test "an expired but untaken lease can still be renewed" {
-    // Renewal is a pure compare-and-set: nobody took the lease over, so the holder keeps it even
-    // just after expiry. Once somebody steals it, the stale revision loses (previous test).
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let first: Claim = claim(mut store, k, "w1", 1_000, 500)?
-    if first is .Acquired { lease, revision } {
-        let held: Held = Held { lease, revision }
-        if renew(mut store, k, held, 1_600, 500)? is .Some(next) {
-            assert next.lease.expires_at == 2_100
-            assert next.lease.epoch == 1
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        // Renewal is a pure compare-and-set: nobody took the lease over, so the holder keeps it even
+        // just after expiry. Once somebody steals it, the stale revision loses (previous test).
+        let k = flow.store.Key.new("t1", "leases/a")
+        let first: Claim = claim(k, "w1", 1_000, 500)?
+        if first is .Acquired { lease, revision } {
+            let held: Held = Held { lease, revision }
+            if renew(k, held, 1_600, 500)? is .Some(next) {
+                assert next.lease.expires_at == 2_100
+                assert next.lease.epoch == 1
+            } else {
+                assert false
+            }
         } else {
             assert false
         }
-    } else {
-        assert false
     }
 }
 
 test "a zero ttl is refused" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let bad: bool = try {
-        let _ = claim(mut store, k, "w1", 1_000, 0)?
-        false
-    } catch {
-        flow.store.Error.Malformed { .. } => true,
-        e => {
-            dbg(e)
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let bad: bool = try {
+            let _ = claim(k, "w1", 1_000, 0)?
             false
+        } catch {
+            flow.store.Error.Malformed { .. } => true,
+            e => {
+                dbg(e)
+                false
+            }
         }
+        assert bad
     }
-    assert bad
 }
 
 test "a corrupt lease record is refused instead of resurrected" {
-    let store = flow.store.Mem.new()
-    let k = flow.store.Key.new("t1", "leases/a")
-    let _ = store.put(k, std.bytes.of_str("{"), flow.store.Audit.new("test", 1, "corrupt"), .Any, MAX_BYTES)?
-    let bad: bool = try {
-        let _ = claim(mut store, k, "w1", 1_000, 500)?
-        false
-    } catch {
-        flow.store.Error.Malformed { .. } => true,
-        e => {
-            dbg(e)
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k = flow.store.Key.new("t1", "leases/a")
+        let _ = flow.store.Store.put(k, std.bytes.of_str("{"), flow.store.Audit.new("test", 1, "corrupt"), .Any, MAX_BYTES)?
+        let bad: bool = try {
+            let _ = claim(k, "w1", 1_000, 500)?
             false
+        } catch {
+            flow.store.Error.Malformed { .. } => true,
+            e => {
+                dbg(e)
+                false
+            }
         }
+        assert bad
     }
-    assert bad
 }

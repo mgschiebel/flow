@@ -5,70 +5,85 @@ priv fn apply(run: str, step: str) -> Idem {
 }
 
 test "one worker begins a key" {
-    let store = flow.store.Mem.new()
-    let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
-    if begin(mut store, k, "w1", 100)? is .Began { revision } {
-        assert revision == 1
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
+        if begin(k, "w1", 100)? is .Began { revision } {
+            assert revision == 1
+        } else {
+            assert false
+        }
     }
 }
 
 test "a second worker is busy, then sees done" {
-    let store = flow.store.Mem.new()
-    let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
-    let rev: u64 = 0
-    if begin(mut store, k, "w1", 100)? is .Began { revision } {
-        rev = revision
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
+        let rev: u64 = 0
+        if begin(k, "w1", 100)? is .Began { revision } {
+            rev = revision
+        } else {
+            assert false
+        }
+        if begin(k, "w2", 120)? is .Busy { owner, at } {
+            assert owner == "w1"
+            assert at == 100
+        } else {
+            assert false
+        }
+        assert finish(k, rev, "w1", 130)?
+        assert begin(k, "w2", 140)? is .Done
     }
-    if begin(mut store, k, "w2", 120)? is .Busy { owner, at } {
-        assert owner == "w1"
-        assert at == 100
-    } else {
-        assert false
-    }
-    assert finish(mut store, k, rev, "w1", 130)?
-    assert begin(mut store, k, "w2", 140)? is .Done
 }
 
 test "finish needs the current revision" {
-    let store = flow.store.Mem.new()
-    let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
-    let rev: u64 = 0
-    if begin(mut store, k, "w1", 100)? is .Began { revision } {
-        rev = revision
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
+        let rev: u64 = 0
+        if begin(k, "w1", 100)? is .Began { revision } {
+            rev = revision
+        } else {
+            assert false
+        }
+        assert !(finish(k, rev + 1, "w1", 110)?)
+        assert finish(k, rev, "w1", 120)?
+        assert !(finish(k, rev, "w1", 130)?)
+        assert begin(k, "w2", 140)? is .Done
     }
-    assert !(finish(mut store, k, rev + 1, "w1", 110)?)
-    assert finish(mut store, k, rev, "w1", 120)?
-    assert !(finish(mut store, k, rev, "w1", 130)?)
-    assert begin(mut store, k, "w2", 140)? is .Done
 }
 
 test "keys are per step" {
-    let store = flow.store.Mem.new()
-    let a: flow.store.Key = apply("run-1", "step-1").key("t1")?
-    let b: flow.store.Key = apply("run-1", "step-2").key("t1")?
-    assert begin(mut store, a, "w1", 100)? is .Began { .. }
-    assert begin(mut store, b, "w1", 100)? is .Began { .. }
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let a: flow.store.Key = apply("run-1", "step-1").key("t1")?
+        let b: flow.store.Key = apply("run-1", "step-2").key("t1")?
+        assert begin(a, "w1", 100)? is .Began { .. }
+        assert begin(b, "w1", 100)? is .Began { .. }
+    }
 }
 
 test "a corrupt idempotency record is refused" {
-    let store = flow.store.Mem.new()
-    let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
-    let _ = store.put(k, std.bytes.of_str("{"), flow.store.Audit.new("test", 1, "corrupt"), .Any, MAX_BYTES)?
-    let bad: bool = try {
-        let _ = begin(mut store, k, "w1", 100)?
-        false
-    } catch {
-        flow.store.Error.Malformed { .. } => true,
-        e => {
-            dbg(e)
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k: flow.store.Key = apply("run-1", "step-1").key("t1")?
+        let _ = flow.store.Store.put(k, std.bytes.of_str("{"), flow.store.Audit.new("test", 1, "corrupt"), .Any, MAX_BYTES)?
+        let bad: bool = try {
+            let _ = begin(k, "w1", 100)?
             false
+        } catch {
+            flow.store.Error.Malformed { .. } => true,
+            e => {
+                dbg(e)
+                false
+            }
         }
+        assert bad
     }
-    assert bad
 }

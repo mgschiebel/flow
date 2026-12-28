@@ -35,24 +35,24 @@ pub fn key(tenant: str, run: str, seq: u64) -> flow.store.Key fails { flow.store
 
 /// Appends one event and returns its revision. Appending the same `(run, seq)` twice fails
 /// `Conflict`, which is how a double transition shows up in the trail.
-pub fn append<B: flow.store.Store>(mut s: B, tenant: str, run: str, event: Event) -> u64 fails { flow.store.Error } {
+pub fn append(tenant: str, run: str, event: Event) -> u64 needs { flow.store.Store } fails { flow.store.Error } {
     let k: flow.store.Key = key(tenant, run, event.seq)?
     let at: u64 = event.at
     let actor: str = event.actor.clone()
     let body: Vec<u8> = flow.record.encode(event.clone())
-    s.put(k, move body, flow.store.Audit.new(actor, at, "audit"), .Missing, MAX_BYTES)?
+    flow.store.Store.put(k, move body, flow.store.Audit.new(actor, at, "audit"), .Missing, MAX_BYTES)?
 }
 
 /// A run's trail in sequence order, at most `limit` events.
-pub fn trail<B: flow.store.Store>(mut s: B, tenant: str, run: str, limit: u64) -> Vec<Event> fails { flow.store.Error } {
+pub fn trail(tenant: str, run: str, limit: u64) -> Vec<Event> needs { flow.store.Store } fails { flow.store.Error } {
     let base: str = "audit/"
     base.push(run)
     base.push("/")
-    let items: Vec<flow.store.Summary> = s.list(tenant, base, limit)?
+    let items: Vec<flow.store.Summary> = flow.store.Store.list(tenant, base, limit)?
     let out: Vec<Event> = []
     for item in move items {
         let k: flow.store.Key = flow.store.Key.new(tenant, item.name)
-        let .Some(e) = s.get(k, MAX_BYTES)? else { continue }
+        let .Some(e) = flow.store.Store.get(k, MAX_BYTES)? else { continue }
         out.push(flow.record.decode<Event>(e.bytes, "audit event")?)
     }
     out

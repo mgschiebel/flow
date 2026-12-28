@@ -11,7 +11,7 @@ for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
 | File | Owns |
 |---|---|
 | `store.blood` | The storage facade: `Key`, `Audit`, `Expect`, `Entry`, `Summary`, `Error`, the `Store` trait and the key/tenant grammar. |
-| `store_mem.blood` | The in-memory backend, reference implementation of `Store`. |
+| `store_mem.blood` | `layer Memory`: the in-memory backend and reference implementation. |
 | `store_check.blood` | `check_store`: the conformance suite every backend must pass. |
 | `run.blood` | The run/step state machine (`State`, `Event`, `State.apply`), terminals, and the fan-out join (`Join`, `join_outcome`). |
 | `record.blood` | JSON record codec; bad bytes or bad JSON fail `Malformed`, never a JSON error. |
@@ -22,7 +22,8 @@ for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
 | `audit.blood` | Append-only audit trail: `append`, `trail`, unique caller-assigned sequences. |
 | `engine.blood` | Composition: `enqueue`, `claim_next`, `heartbeat`, `complete`/`failed`/`retry`/`suspend`/`resume`/`cancel`, `run_worker`, `progress`, `read_step`. |
 | `docs/postgres.md` | Feasibility of a Postgres/SQL backend behind the facade (investigated, not implemented). |
-| `docs/facade.md` | Proposed contract change: `Store` as a service + layers, because trait impls cannot carry capabilities. |
+| `store-sql/` | `flow.store.sql`: the `Store` layer over `sql.Db` (Postgres via `sql.pg`, embedded via `sql.sqlite`). Own package: `cd store-sql && blood test`. |
+| `docs/facade.md` | Why `Store` is a service + layers (decided and implemented in 0.5.0). |
 
 Everything above sits on `Store` alone: no facade change was needed for leases, retries, timers,
 idempotency or the trail. All time is passed in by the caller (`now`, `at`, `Audit.at`), never read
@@ -30,9 +31,23 @@ from a clock, so every decision replays.
 
 ## The storage contract (frozen for 0.1.x)
 
-Callers reach durable state only through `Store`. A backend maps keys to its own layout and never
-leaks provider details; swapping memory for a filesystem, embedded database or PostgreSQL backend
-cannot change caller code.
+Callers reach durable state only through `flow.store.Store`, a **service**: a backend is a `layer`
+provided at the program root. (Blood traits are strictly pure, so a capability-bearing backend could
+never implement a trait — see `docs/facade.md`.) A backend maps keys to its own layout and never
+leaks provider details; swapping memory for an embedded database or PostgreSQL cannot change caller
+code.
+
+```blood
+// application root: one layer for the process
+let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+defer { std.sync.Shared.release_mutex(move cells) }
+provide { flow.store.Memory(cells) } {
+    flow.engine.run_worker("tenant-1", "w1", now, ttl, 10, handler)?
+}
+```
+
+Every store-touching function declares `needs { flow.store.Store }`; the core package itself needs no
+host access at all (`caps: []`).
 
 - **Logical keys only.** A `Key` is `(tenant, name)`; `name` is `/`-separated segments of
   `A-Z a-z 0-9 . _ -`, at most 128 bytes per segment and 512 bytes per name. `.` and `..` segments
@@ -152,12 +167,30 @@ engine rather than the caller. Keys inside one tenant: `runs/<run>`, `steps/<run
   never an event for a transition that did not happen. The step record's own store audit metadata
   still names the actor, time and reason, so reconciliation can re-append.
 
+## A real database
+
+`store-sql/` is `flow.store.sql`: the same `Store` service over `sql.Db`, with no provider type in any
+signature. Provide a `Db` and the layer together:
+
+```blood
+provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), flow.store.sql.Records } {
+    flow.store.sql.create_schema()?          // one table, dialect-aware DDL
+    flow.engine.run_worker("tenant-1", "w1", now, ttl, 10, handler)?
+}
+```
+
+`sql.sqlite.Open(path, options)` (or `sql.sqlite.Memory`) swaps the provider without touching the
+engine. The adapter passes `flow.store.check_store` in `store-sql/tests.blood` against in-memory
+SQLite, which is what local CI runs. Design notes and the Postgres mapping: `docs/postgres.md`.
+
 ## Develop
 
 ```sh
-blood check
+blood check          # core
 blood test
 blood lint
+
+cd store-sql && blood pkg lock && blood test   # SQL adapter (pins the core tag)
 ```
 
 License: MIT (see LICENSE).

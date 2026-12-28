@@ -9,62 +9,77 @@ priv fn timer(id: str, at: u64) -> Timer {
 }
 
 test "arm then fire at the boundary" {
-    let store = flow.store.Mem.new()
-    let _ = arm(mut store, "t1", timer("a", 500), audit(1))?
-    assert due(mut store, "t1", 499, 10)?.len() == 0
-    let d: Vec<Due> = due(mut store, "t1", 500, 10)?
-    assert d.len() == 1
-    if d.len() == 1 {
-        assert d[0].timer.id == "a"
-        assert d[0].timer.at == 500
-        assert d[0].timer.payload == "p-a"
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let _ = arm("t1", timer("a", 500), audit(1))?
+        assert due("t1", 499, 10)?.len() == 0
+        let d: Vec<Due> = due("t1", 500, 10)?
+        assert d.len() == 1
+        if d.len() == 1 {
+            assert d[0].timer.id == "a"
+            assert d[0].timer.at == 500
+            assert d[0].timer.payload == "p-a"
+        }
     }
 }
 
 test "due is ordered oldest first and bounded" {
-    let store = flow.store.Mem.new()
-    let _ = arm(mut store, "t1", timer("b", 300), audit(1))?
-    let _ = arm(mut store, "t1", timer("a", 300), audit(1))?
-    let _ = arm(mut store, "t1", timer("z", 100), audit(1))?
-    let all: Vec<Due> = due(mut store, "t1", 400, 10)?
-    assert all.len() == 3
-    if all.len() == 3 {
-        assert all[0].timer.id == "z"
-        assert all[1].timer.id == "a"
-        assert all[2].timer.id == "b"
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let _ = arm("t1", timer("b", 300), audit(1))?
+        let _ = arm("t1", timer("a", 300), audit(1))?
+        let _ = arm("t1", timer("z", 100), audit(1))?
+        let all: Vec<Due> = due("t1", 400, 10)?
+        assert all.len() == 3
+        if all.len() == 3 {
+            assert all[0].timer.id == "z"
+            assert all[1].timer.id == "a"
+            assert all[2].timer.id == "b"
+        }
+        assert due("t1", 400, 2)?.len() == 2
+        assert due("t1", 400, 0)?.len() == 0
     }
-    assert due(mut store, "t1", 400, 2)?.len() == 2
-    assert due(mut store, "t1", 400, 0)?.len() == 0
 }
 
 test "a timer fires once" {
-    let store = flow.store.Mem.new()
-    let _ = arm(mut store, "t1", timer("a", 100), audit(1))?
-    let d: Vec<Due> = due(mut store, "t1", 100, 10)?
-    if d.len() == 1 {
-        assert take(mut store, d[0], audit(2))?
-        assert due(mut store, "t1", 100, 10)?.len() == 0
-        assert !(take(mut store, d[0], audit(3))?)
-    } else {
-        assert false
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let _ = arm("t1", timer("a", 100), audit(1))?
+        let d: Vec<Due> = due("t1", 100, 10)?
+        if d.len() == 1 {
+            assert take(d[0], audit(2))?
+            assert due("t1", 100, 10)?.len() == 0
+            assert !(take(d[0], audit(3))?)
+        } else {
+            assert false
+        }
     }
 }
 
 test "arming the same timer twice is refused and a new time is separate" {
-    let store = flow.store.Mem.new()
-    assert arm(mut store, "t1", timer("a", 100), audit(1))? is .Some(_)
-    assert arm(mut store, "t1", timer("a", 100), audit(2))? is .None
-    assert arm(mut store, "t1", timer("a", 200), audit(3))? is .Some(_)
-    assert due(mut store, "t1", 300, 10)?.len() == 2
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        assert arm("t1", timer("a", 100), audit(1))? is .Some(_)
+        assert arm("t1", timer("a", 100), audit(2))? is .None
+        assert arm("t1", timer("a", 200), audit(3))? is .Some(_)
+        assert due("t1", 300, 10)?.len() == 2
+    }
 }
 
 test "cancel stops a timer and is idempotent" {
-    let store = flow.store.Mem.new()
-    let k: flow.store.Key = key("t1", 100, "a")?
-    let rev: u64 = arm(mut store, "t1", timer("a", 100), audit(1))? ?? 0
-    assert cancel(mut store, k, rev, audit(2))?
-    assert !(cancel(mut store, k, rev, audit(3))?)
-    assert due(mut store, "t1", 100, 10)?.len() == 0
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let k: flow.store.Key = key("t1", 100, "a")?
+        let rev: u64 = arm("t1", timer("a", 100), audit(1))? ?? 0
+        assert cancel(k, rev, audit(2))?
+        assert !(cancel(k, rev, audit(3))?)
+        assert due("t1", 100, 10)?.len() == 0
+    }
 }
 
 test "a bad id is refused" {
@@ -82,7 +97,10 @@ test "a bad id is refused" {
 }
 
 test "timers are tenant scoped" {
-    let store = flow.store.Mem.new()
-    let _ = arm(mut store, "t1", timer("a", 100), audit(1))?
-    assert due(mut store, "t2", 400, 10)?.len() == 0
+    let cells: std.sync.Shared<std.sync.Mutex<flow.store.MemState>> = std.sync.Shared.new_mutex(flow.store.MemState.new())
+    defer { std.sync.Shared.release_mutex(move cells) }
+    provide { flow.store.Memory(cells) } {
+        let _ = arm("t1", timer("a", 100), audit(1))?
+        assert due("t2", 400, 10)?.len() == 0
+    }
 }
