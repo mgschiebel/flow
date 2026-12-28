@@ -34,6 +34,9 @@ Rules:
 - Tests live in sibling `*_tests.blood` files. New non-trivial logic needs a test.
 - `examples/worker/` must keep depending only on published tags, never on `../..`: it is the
   consumability check for the release.
+- At each release, `flowdb`'s `flow` dep must point at the **same** tag being cut; consumers then
+  pin that one core tag. A different core tag on the adapter's edge makes `blood pkg lock` refuse
+  the workspace with `pinned twice with different hash`.
 - SQL that is meant to be portable must also pass `store-sql/ci/pg-conformance.sh` (real Postgres).
   SQLite alone does not prove dialect neutrality: passing a number into a text function is the kind
   of thing only PostgreSQL rejects.

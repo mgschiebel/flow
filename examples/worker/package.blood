@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep {
             name: "flow"
-            source: .Git { url: "https://github.com/mgschiebel/flow.git", tag: "v0.5.1" }
+            source: .Git { url: "https://github.com/mgschiebel/flow.git", tag: "v0.5.0" }
         }
         Dep {
             name: "flowdb"

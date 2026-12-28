@@ -20,10 +20,10 @@ Lock {
     LockedDep {
       name: "flowdb"
       url: "https://github.com/mgschiebel/flow.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.5.0"
-      commit: "7e953940be66230c1caf972900ccd1f14e307821"
-      hash: "blake3:b72bf1d9fbb35c085f8f112b0fe27340db255940d2ef3c09c98f4bf729af2552"
+      version: "0.1.1"
+      ref: "refs/tags/v0.5.1"
+      commit: "6c44f504e15b09cf64f735fe09faec458e8ab7f3"
+      hash: "blake3:af4dcf4222b81f57655328ab70710d01f4a1bb06cd122f152bd7462087f6ffd4"
       path: "store-sql"
       deps: ["flow", "sql"]
       caps: [.Clock, .Db, .Fs, .Stdio]

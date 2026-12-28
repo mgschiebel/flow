@@ -39,7 +39,7 @@ pub fn main() -> u8 fails { pg.Error, flow.store.Error, sql.Error, std.sys.IoErr
             provide { flowdb.Records } {
                 flowdb.create_schema()?
                 let failures: u64 = 0
-                failures = contract_checks(mut failures)?
+                failures = contract_checks(mut failures)
                 failures = queue_checks(mut failures)?
                 if failures > 0 {
                     say("${failures} check(s) failed on Postgres")
@@ -60,7 +60,7 @@ fn contract_checks(mut failures: u64) -> u64 needs { flow.store.Store, std.sys.S
     check("the store contract holds", found.len() == 0, mut failures)
 }
 
-fn queue_checks(mut failures: u64) -> u64 needs { flow.store.Store, std.sys.Stdio } {
+fn queue_checks(mut failures: u64) -> u64 needs { flow.store.Store, std.sys.Stdio } fails { flow.store.Error } {
     let target: flow.engine.Target = flow.engine.Target { run: "pg-run", step: "turn" }
     let queued: flow.engine.Enqueued = flow.engine.enqueue("pg-check", target, "ci", 1_000)?
     failures = check("enqueue adds the step", queued is .Added { .. }, mut failures)
