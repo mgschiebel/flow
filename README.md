@@ -22,6 +22,7 @@ for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
 | `audit.blood` | Append-only audit trail: `append`, `trail`, unique caller-assigned sequences. |
 | `engine.blood` | Composition: `enqueue`, `claim_next`, `heartbeat`, `complete`/`failed`/`retry`/`suspend`/`resume`/`cancel`, `run_worker`, `progress`, `read_step`. |
 | `docs/postgres.md` | Feasibility of a Postgres/SQL backend behind the facade (investigated, not implemented). |
+| `docs/facade.md` | Proposed contract change: `Store` as a service + layers, because trait impls cannot carry capabilities. |
 
 Everything above sits on `Store` alone: no facade change was needed for leases, retries, timers,
 idempotency or the trail. All time is passed in by the caller (`now`, `at`, `Audit.at`), never read

@@ -1,8 +1,9 @@
 # Postgres-backed `Store`: feasibility (Blood 0.0.25)
 
 *Investigated December 28, 2026 against the official packages fetched with `blood pkg add`, Blood
-`0.0.25`. Conclusion: **feasible, and no facade change is needed**. Nothing in this document is
-implemented yet.*
+`0.0.25`. Conclusion: the SQL layer is **feasible and typechecked**, but plugging it in needs the
+facade change proposed in [`facade.md`](facade.md): `Store` must become a service, because trait
+impls cannot carry the `.Db` capability. Nothing here is implemented yet.*
 
 ## What ships in 0.0.25
 
@@ -19,11 +20,13 @@ So the portable route already exists: **`Store` over `sql`, with `sql.pg` (or `s
 
 ## Recommended shape
 
-A separate package, not part of `flow`:
+A separate package, not part of `flow`, and a `layer` rather than a trait impl (`docs/facade.md`
+explains why a trait cannot carry `.Db`):
 
 ```
-flow.store.sql      Store over `needs { Db }`          caps: [.Db]
-flow.store.pg       (or the caller) provides sql.pg.Open(...)   -- infrastructure, not app code
+flow.store.sql      layer Pg: flow.store.Store needs { sql.Db }   caps: [.Db]
+flow.store.sql      layer Sqlite: flow.store.Store needs { sql.Db }
+                     the caller provides sql.pg.Open(...) || sql.sqlite.Open(...)   -- infrastructure
 ```
 
 Why separate: adding `pg`/`sql.pg` to the core `flow` package would force `.Clock .Fs .Net .Random`
