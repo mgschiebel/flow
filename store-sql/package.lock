@@ -15,8 +15,8 @@ Lock {
       url: "https://github.com/mgschiebel/flow.git"
       version: "0.5.0"
       ref: "refs/tags/v0.5.0"
-      commit: "f28227f1440f454fc04b97496739631c72906c01"
-      hash: "blake3:8dcc865e944e6f91574362dbd53da1fbf81b2941b39c920b5f6b59071ce5e759"
+      commit: "7e953940be66230c1caf972900ccd1f14e307821"
+      hash: "blake3:508688c7227e838728ae369c9ea7ebd4722dc85667bfbf5c42fbc607d52ce2da"
     }
     LockedDep {
       name: "sql"
