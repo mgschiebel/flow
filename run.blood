@@ -1,0 +1,172 @@
+namespace flow.run
+
+// The durable run/step machine. A run and each of its steps share one state type: the engine
+// drives steps with these transitions, and a run's own state is the join of its steps
+// (`join_outcome`). The machine is pure: it reads no clock, no store and no randomness. The
+// engine decides *when* an event happens (for example sending `Due` only once `not_before` has
+// passed), which keeps replays and tests deterministic.
+
+/// Where a run or step is. `attempt` is the number of the current attempt, starting at 1.
+@derive(std.Eq, std.Show)
+pub enum State {
+    /// Created but not started.
+    Pending,
+    /// Held by a worker. A think/work step stays here while it runs.
+    Running { attempt: u32 },
+    /// Parked for a human answer; resumes into the same attempt.
+    WaitingHuman { attempt: u32 },
+    /// The attempt failed and a later attempt is scheduled.
+    Retry { attempt: u32, not_before: u64 },
+    /// Stopped on purpose; never resumed.
+    Cancelled { reason: str },
+    /// Finished successfully.
+    Completed,
+    /// Finished with an error; never retried.
+    Failed { reason: str },
+}
+
+/// What happens to a run or step. `Due` means the retry timer has expired.
+@derive(std.Eq, std.Show)
+pub enum Event {
+    Start,
+    /// Park the step until a human answers.
+    Suspend,
+    /// The human answered; continue the same attempt.
+    Resume,
+    Succeed,
+    Fail { reason: str },
+    /// Schedule another attempt, no earlier than `not_before`.
+    Retry { not_before: u64 },
+    Due,
+    Cancel { reason: str },
+}
+
+/// An event that the state does not allow, reported instead of silently ignored.
+@derive(std.Eq, std.Show)
+pub struct Illegal {
+    pub from: State
+    pub event: Event
+}
+
+/// Applies one event, or fails `Illegal`. Legal transitions:
+///
+/// | from | event | to |
+/// |---|---|---|
+/// | Pending | Start | Running 1 |
+/// | Pending | Cancel | Cancelled |
+/// | Running n | Suspend | WaitingHuman n |
+/// | Running n | Succeed | Completed |
+/// | Running n | Fail | Failed |
+/// | Running n | Retry at | Retry n+1 |
+/// | Running n | Cancel | Cancelled |
+/// | WaitingHuman n | Resume | Running n |
+/// | WaitingHuman n | Fail | Failed |
+/// | WaitingHuman n | Cancel | Cancelled |
+/// | Retry n at | Due | Running n |
+/// | Retry n at | Cancel | Cancelled |
+///
+/// Terminal states (Completed, Failed, Cancelled) accept nothing: a finished run is immutable, and
+/// the audit trail records it rather than mutating it.
+pub fn State.apply(s: State, ev: Event) -> State fails { Illegal } {
+    let next: Option<State> = match (s, ev) {
+        (.Pending, .Start) => .Some(.Running { attempt: 1 }),
+        (.Pending, .Cancel { reason }) => .Some(.Cancelled { reason: reason.clone() }),
+        (.Running { attempt }, .Suspend) => .Some(.WaitingHuman { attempt }),
+        (.Running { .. }, .Succeed) => .Some(.Completed),
+        (.Running { .. }, .Fail { reason }) => .Some(.Failed { reason: reason.clone() }),
+        (.Running { attempt }, .Retry { not_before }) => {
+            .Some(.Retry { attempt: attempt + 1, not_before })
+        }
+        (.Running { .. }, .Cancel { reason }) => .Some(.Cancelled { reason: reason.clone() }),
+        (.WaitingHuman { attempt }, .Resume) => .Some(.Running { attempt }),
+        (.WaitingHuman { .. }, .Fail { reason }) => .Some(.Failed { reason: reason.clone() }),
+        (.WaitingHuman { .. }, .Cancel { reason }) => .Some(.Cancelled { reason: reason.clone() }),
+        (.Retry { attempt, .. }, .Due) => .Some(.Running { attempt }),
+        (.Retry { .. }, .Cancel { reason }) => .Some(.Cancelled { reason: reason.clone() }),
+        _ => .None,
+    }
+    let .Some(n) = next else { fail Illegal { from: s.clone(), event: ev.clone() } }
+    n
+}
+
+/// True for Completed, Failed and Cancelled.
+pub fn State.is_terminal(s: State) -> bool {
+    match s {
+        .Completed | .Failed { .. } | .Cancelled { .. } => true,
+        _ => false,
+    }
+}
+
+/// True when a human answer unblocks the step.
+pub fn State.needs_human(s: State) -> bool {
+    match s {
+        .WaitingHuman { .. } => true,
+        _ => false,
+    }
+}
+
+/// How a fan-out joins its children.
+@derive(Copy, std.Eq, std.Show)
+pub enum Join {
+    /// Complete only when every child completed; any failed or cancelled child fails the join.
+    All,
+    /// Complete as soon as one child completed; fail once every child is terminal and none did.
+    Any,
+    /// Like `All`, but a cancelled child does not fail the join: siblings may still finish.
+    FailFast,
+}
+
+/// What a fan-out join reports right now.
+@derive(Copy, std.Eq, std.Show)
+pub enum Outcome {
+    /// At least one child may still change the answer.
+    Pending,
+    Completed,
+    Failed,
+}
+
+/// Joins the states of a fan-out's children. Empty fan-outs: `All` and `FailFast` complete
+/// vacuously, `Any` fails (nothing completed).
+pub fn join_outcome(join: Join, children: [State]) -> Outcome {
+    let completed: u64 = 0
+    let bad: u64 = 0
+    let cancelled: u64 = 0
+    let open: u64 = 0
+    for s in children {
+        match s {
+            .Completed => completed += 1,
+            .Failed { .. } => bad += 1,
+            .Cancelled { .. } => cancelled += 1,
+            _ => open += 1,
+        }
+    }
+    match join {
+        .All => {
+            if bad + cancelled > 0 {
+                .Failed
+            } else if open == 0 {
+                .Completed
+            } else {
+                .Pending
+            }
+        }
+        .Any => {
+            if completed > 0 {
+                .Completed
+            } else if open == 0 {
+                .Failed
+            } else {
+                .Pending
+            }
+        }
+        .FailFast => {
+            if bad > 0 {
+                .Failed
+            } else if open == 0 {
+                .Completed
+            } else {
+                .Pending
+            }
+        }
+    }
+}

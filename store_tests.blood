@@ -1,0 +1,46 @@
+namespace flow.store
+
+test "key path is tenant then name" {
+    assert Key.path(Key.new("acme", "runs/r-1")) == "acme/runs/r-1"
+    assert Key.path(Key.new("a", "b")) == "a/b"
+}
+
+test "valid keys pass the grammar" {
+    let keys: Vec<Key> = [
+        Key.new("acme", "a"),
+        Key.new("t-1", "runs/2026/r-1.record"),
+        Key.new("a_0", "queues/tenant-a/step_1"),
+    ]
+    for k in keys {
+        Key.check(k)?
+    }
+}
+
+test "invalid keys fail Malformed before any I/O" {
+    let keys: Vec<Key> = [
+        Key.new("acme", ""),
+        Key.new("acme", "/lead"),
+        Key.new("acme", "trail/"),
+        Key.new("acme", "a//b"),
+        Key.new("acme", "a/../b"),
+        Key.new("acme", "a/./b"),
+        Key.new("acme", "back\\slash"),
+        Key.new("Acme", "upper/tenant"),
+        Key.new("", "empty/tenant"),
+        Key.new("acme", "space in/key"),
+        Key.new("acme", "nul\u{0}/key"),
+    ]
+    for k in keys {
+        let err: bool = try {
+            Key.check(k)?
+            false
+        } catch {
+            Error.Malformed { .. } => true,
+            e => {
+                dbg(e)
+                false
+            }
+        }
+        assert err
+    }
+}

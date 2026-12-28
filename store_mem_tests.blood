@@ -1,0 +1,14 @@
+namespace flow.store
+
+test "memory backend satisfies the store contract" {
+    let fails: Vec<Failure> = check_store(mut Mem.new())
+    for f in fails {
+        dbg(f.clone())
+    }
+    assert fails.len() == 0
+}
+
+test "a fresh backend per run keeps the suite independent" {
+    assert check_store(mut Mem.new()).len() == 0
+    assert check_store(mut Mem.new()).len() == 0
+}

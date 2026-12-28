@@ -1,0 +1,21 @@
+# Agent instructions
+
+This is a Blood package (`package.blood` + `.blood` files) at toolchain `0.0.25`.
+
+```sh
+blood check
+blood test
+blood lint
+```
+
+Rules:
+
+- Pure Blood only. No FFI, no hand-written non-Blood code. Dependencies only official Blood packages
+  or our own pure-Blood repos, added with `blood pkg add` so `package.lock` pins them.
+- MIT. Keep `LICENSE` and the ported-source notices intact.
+- `store.blood` (the facade contract) and `run.blood` (the state machine) are the frozen contract
+  for 0.1.x: change them only with the coordinator, and bump the version when you do.
+- Every backend must pass `flow.store.check_store`. Never weaken or delete a conformance check to
+  make a backend pass; report the violation instead.
+- Tests live in sibling `*_tests.blood` files. New non-trivial logic needs a test.
+- Never report green without the command output. Report failures and skipped checks honestly.

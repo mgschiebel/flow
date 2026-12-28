@@ -1,0 +1,115 @@
+namespace flow.store
+
+// The in-memory backend: the reference implementation of `Store`, used by tests and by any
+// process that wants durable runs without a database. It keeps a tombstone per deleted key so
+// revisions stay monotonic after a delete.
+
+struct Cell {
+    rev: u64
+    bytes: Vec<u8>
+    audit: Audit
+    live: bool
+}
+
+/// An in-memory `Store`. Not thread-safe: a shared store lives behind the engine's own lock.
+pub struct Mem {
+    cells: Map<str, Cell>
+}
+
+pub fn Mem.new() -> Mem {
+    Mem { cells: Map.new() }
+}
+
+impl Store for Mem {
+    fn get(mut s: Self, key: Key, max_bytes: u64) -> Option<Entry> fails { Error } {
+        Key.check(key)?
+        let .Some(c) = s.cells.lookup(Key.path(key)) else { return .None }
+        if !c.live { return .None }
+        if c.bytes.len() > max_bytes {
+            fail Error.TooLarge { limit: max_bytes, actual: c.bytes.len() }
+        }
+        .Some(Entry { revision: c.rev, bytes: c.bytes, audit: c.audit })
+    }
+
+    fn put(
+        mut s: Self,
+        key: Key,
+        move bytes: Vec<u8>,
+        audit: Audit,
+        expect: Expect,
+        max_bytes: u64,
+    ) -> u64 fails { Error } {
+        Key.check(key)?
+        if bytes.len() > max_bytes {
+            fail Error.TooLarge { limit: max_bytes, actual: bytes.len() }
+        }
+        let path: str = Key.path(key)
+        let prev_rev: u64 = 0
+        let live: bool = false
+        if s.cells.lookup(path.clone()) is .Some(c) {
+            prev_rev = c.rev
+            live = c.live
+        }
+        check_expect(expect, live, prev_rev)?
+        let next: u64 = prev_rev + 1
+        s.cells.insert(move path, Cell { rev: next, bytes, audit: audit.clone(), live: true })
+        next
+    }
+
+    fn delete(mut s: Self, key: Key, expect: Expect, audit: Audit) -> u64 fails { Error } {
+        Key.check(key)?
+        let path: str = Key.path(key)
+        let .Some(prev) = s.cells.lookup(path.clone()) else { fail Error.NotFound }
+        if !prev.live { fail Error.NotFound }
+        check_expect(expect, true, prev.rev)?
+        let next: u64 = prev.rev + 1
+        s.cells.insert(move path, Cell { rev: next, bytes: [], audit: audit.clone(), live: false })
+        next
+    }
+
+    fn list(mut s: Self, tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error } {
+        check_tenant(tenant)?
+        let owner: str = ""
+        owner.push(tenant)
+        owner.push("/")
+        let base: str = ""
+        base.push(owner)
+        base.push(prefix)
+        let names: Vec<str> = []
+        for name in s.cells.keys_view() {
+            if name.starts_with(base) {
+                names.push(name.clone())
+            }
+        }
+        names.sort()
+        let out: Vec<Summary> = []
+        for name in move names {
+            if out.len() >= limit { break }
+            let rel: str = ""
+            rel.push(name[owner.len()..])
+            let .Some(c) = s.cells.lookup(name) else { continue }
+            if c.live {
+                out.push(Summary { name: move rel, revision: c.rev, len: c.bytes.len() })
+            }
+        }
+        out
+    }
+}
+
+priv fn check_expect(expect: Expect, live: bool, rev: u64) fails { Error } {
+    if live {
+        match expect {
+            .Any => {}
+            .Missing => fail Error.Conflict { expected: expect, actual: .Some(rev) }
+            .Revision { rev: want } => {
+                if want != rev { fail Error.Conflict { expected: expect, actual: .Some(rev) } }
+            }
+        }
+    } else {
+        match expect {
+            .Any => {}
+            .Missing => {}
+            .Revision { .. } => fail Error.Conflict { expected: expect, actual: .None }
+        }
+    }
+}

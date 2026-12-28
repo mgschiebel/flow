@@ -1,0 +1,196 @@
+namespace flow.store
+
+// The storage facade. Every durable artifact of a flow (run records, step records, queue items,
+// audit entries, snapshots) is reached through `Store` and nothing else: callers know logical
+// keys, never paths, tables, buckets or provider APIs. A backend that can honour the four
+// operations below is a valid backend, and `flow.store.check_store` is the suite it must pass.
+//
+// Contract every backend must satisfy:
+//   * Reads are bounded. `get` fails `TooLarge` when the stored body is longer than `max_bytes`;
+//     it never truncates, and never returns a partial body.
+//   * Writes are atomic. A `put` either lands completely with its audit metadata or leaves the
+//     previous record exactly as it was.
+//   * Revisions are per key, start at 1, and only grow: a key that is written, deleted and
+//     written again never reuses a revision. Revision 0 means "no live record".
+//   * Writes are compare-and-set. `put`/`delete` check `Expect` against the current revision
+//     under the same lock/transaction/atomic rename that performs the write, so two workers
+//     claiming one step cannot both win.
+//   * Tenants are isolated. A `Key` carries its tenant, so a caller cannot address another
+//     tenant's data, and `list` never crosses tenants.
+//   * Keys are validated, not sanitized: a malformed `Key` fails `Malformed` before any I/O.
+//     Backends map the validated key grammar to their own layout and stay path-traversal safe.
+//   * Failures are normalized to `Error`. Provider errors never surface as their own types, so
+//     swapping a backend (filesystem, memory, PostgreSQL) cannot change caller code.
+
+/// Longest accepted key name, in bytes, including `/` separators.
+pub const MAX_NAME: u64 = 512
+
+/// Longest accepted key segment, in bytes.
+pub const MAX_SEGMENT: u64 = 128
+
+/// Longest accepted tenant id, in bytes.
+pub const MAX_TENANT: u64 = 64
+
+/// A logical storage address: a tenant plus a relative key name inside that tenant.
+pub struct Key {
+    pub tenant: str
+    pub name: str
+}
+
+/// Builds a key. Validity is checked by the backend, which fails `Malformed`.
+pub fn Key.new(tenant: str, name: str) -> Key {
+    Key { tenant: tenant.clone(), name: name.clone() }
+}
+
+/// The backend-independent composite path (`<tenant>/<name>`). Tenants cannot contain `/` and
+/// names are `/`-separated, so the mapping is unambiguous. Backends may use it directly or map
+/// it to their own layout; callers must not depend on it.
+pub fn Key.path(k: Key) -> str {
+    let p: str = ""
+    p.push(k.tenant)
+    p.push("/")
+    p.push(k.name)
+    p
+}
+
+/// Rejects keys that could escape a tenant's namespace or upset a backend's layout.
+pub fn Key.check(k: Key) fails { Error } {
+    check_tenant(k.tenant)?
+    let n: u64 = k.name.len()
+    if n == 0 || n > MAX_NAME {
+        fail Error.Malformed { reason: "key name must be 1..=512 bytes" }
+    }
+    for seg in k.name.split("/") {
+        let l: u64 = seg.len()
+        if l == 0 || l > MAX_SEGMENT {
+            fail Error.Malformed { reason: "key segments must be 1..=128 bytes" }
+        }
+        if seg == "." || seg == ".." {
+            fail Error.Malformed { reason: "key segments must not be . or .." }
+        }
+        for i in 0..l {
+            if !name_byte(seg.byte(i)) {
+                fail Error.Malformed { reason: "key bytes must be A-Z a-z 0-9 . _ - with / separators" }
+            }
+        }
+    }
+}
+
+/// Audit metadata carried by every write. The facade never reads a clock: the caller supplies
+/// `at`, so replays and tests are deterministic and the engine can backdate or batch timestamps.
+pub struct Audit {
+    pub actor: str
+    pub at: u64
+    pub reason: str
+}
+
+pub fn Audit.new(actor: str, at: u64, reason: str) -> Audit {
+    Audit { actor: actor.clone(), at, reason: reason.clone() }
+}
+
+/// What a write may replace.
+@derive(Copy, std.Eq, std.Show)
+pub enum Expect {
+    /// No precondition: the last writer wins.
+    Any,
+    /// Only when the key has no live record (never written, or deleted).
+    Missing,
+    /// Only when the live record is exactly this revision.
+    Revision { rev: u64 },
+}
+
+/// A live record as read back.
+pub struct Entry {
+    pub revision: u64
+    pub bytes: Vec<u8>
+    pub audit: Audit
+}
+
+/// A list result: enough to pick work without reading bodies.
+pub struct Summary {
+    pub name: str
+    pub revision: u64
+    pub len: u64
+}
+
+/// The only failure surface of the facade.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// The key has no live record.
+    NotFound,
+    /// The `Expect` did not match the current revision; `actual` is absent when no live record exists.
+    Conflict { expected: Expect, actual: Option<u64> },
+    /// The body or the requested read bound exceeds `limit`.
+    TooLarge { limit: u64, actual: u64 },
+    /// The key or tenant is not valid for this facade.
+    Malformed { reason: str },
+    /// The backend refused access.
+    Denied { reason: str },
+    /// The backend is not reachable or not ready; the caller should retry later.
+    Unavailable { reason: str },
+    /// The backend failed in a way that is not the caller's fault.
+    Internal { reason: str },
+}
+
+/// The four operations every backend implements. Implementations must keep the contract above.
+pub trait Store {
+    /// Reads one live record, failing `TooLarge` instead of truncating.
+    fn get(mut s: Self, key: Key, max_bytes: u64) -> Option<Entry> fails { Error };
+
+    /// Atomically writes one record and returns its new revision.
+    fn put(
+        mut s: Self,
+        key: Key,
+        move bytes: Vec<u8>,
+        audit: Audit,
+        expect: Expect,
+        max_bytes: u64,
+    ) -> u64 fails { Error };
+
+    /// Atomically removes one record and returns the revision of the delete.
+    fn delete(mut s: Self, key: Key, expect: Expect, audit: Audit) -> u64 fails { Error };
+
+    /// Lists live records of one tenant whose name starts with `prefix`, sorted by name, at most
+    /// `limit` of them. Returned names are full key names (tenant-relative, prefix not stripped).
+    /// `limit` of 0 returns nothing.
+    fn list(mut s: Self, tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error };
+}
+
+priv fn check_tenant(t: str) fails { Error } {
+    let l: u64 = t.len()
+    if l == 0 || l > MAX_TENANT {
+        fail Error.Malformed { reason: "tenant must be 1..=64 bytes" }
+    }
+    if !tenant_start(t.byte(0)) {
+        fail Error.Malformed { reason: "tenant must start with a-z or 0-9" }
+    }
+    for i in 1..l {
+        if !tenant_byte(t.byte(i)) {
+            fail Error.Malformed { reason: "tenant bytes must be a-z 0-9 _ -" }
+        }
+    }
+}
+
+priv fn tenant_start(c: u8) -> bool {
+    lower(c) || digit(c)
+}
+
+priv fn tenant_byte(c: u8) -> bool {
+    lower(c) || digit(c) || c == '_' || c == '-'
+}
+
+priv fn name_byte(c: u8) -> bool {
+    lower(c) || upper(c) || digit(c) || c == '.' || c == '_' || c == '-'
+}
+
+priv fn lower(c: u8) -> bool {
+    c >= 'a' && c <= 'z'
+}
+
+priv fn upper(c: u8) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+priv fn digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}

@@ -1,0 +1,45 @@
+namespace flow.store
+
+// A deliberately broken backend: it ignores compare-and-set and the bounds, which the suite must
+// catch. This keeps the conformance suite itself tested instead of merely run.
+
+priv struct Lax {
+    inner: Mem
+}
+
+priv fn Lax.new() -> Lax {
+    Lax { inner: Mem.new() }
+}
+
+impl Store for Lax {
+    fn get(mut s: Self, key: Key, max_bytes: u64) -> Option<Entry> fails { Error } {
+        s.inner.get(key, std.u64.MAX)?
+    }
+
+    fn put(
+        mut s: Self,
+        key: Key,
+        move bytes: Vec<u8>,
+        audit: Audit,
+        expect: Expect,
+        max_bytes: u64,
+    ) -> u64 fails { Error } {
+        s.inner.put(key, move bytes, audit.clone(), .Any, std.u64.MAX)?
+    }
+
+    fn delete(mut s: Self, key: Key, expect: Expect, audit: Audit) -> u64 fails { Error } {
+        s.inner.delete(key, .Any, audit.clone())?
+    }
+
+    fn list(mut s: Self, tenant: str, prefix: str, limit: u64) -> Vec<Summary> fails { Error } {
+        s.inner.list(tenant, prefix, limit)?
+    }
+}
+
+test "the conformance suite catches a backend that ignores the contract" {
+    let fails: Vec<Failure> = check_store(mut Lax.new())
+    for f in fails {
+        dbg(f.clone())
+    }
+    assert fails.len() > 0
+}

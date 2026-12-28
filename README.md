@@ -1,7 +1,83 @@
 # flow
 
-Durable runs with human-in-the-loop pauses, fan-out/joins, retries, leases, scheduling and audit trails for scalable workers; backed by a storage facade.
+Durable runs with human-in-the-loop pauses, fan-out/joins, retries, leases, scheduling and audit
+trails for scalable workers; backed by a storage facade.
 
-Status: pre-alpha scaffold, part of the pure-Blood Skaldsaga ecosystem. See the Skaldsaga handoff for the refactor plan.
+Status: pre-alpha scaffold, part of the pure-Blood Skaldsaga ecosystem. See the Skaldsaga handoff
+for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
+
+## What is here
+
+| File | Owns |
+|---|---|
+| `store.blood` | The storage facade: `Key`, `Audit`, `Expect`, `Entry`, `Summary`, `Error`, the `Store` trait and the key/tenant grammar. |
+| `store_mem.blood` | The in-memory backend, reference implementation of `Store`. |
+| `store_check.blood` | `check_store`: the conformance suite every backend must pass. |
+| `run.blood` | The run/step state machine (`State`, `Event`, `State.apply`), terminals, and the fan-out join (`Join`, `join_outcome`). |
+
+## The storage contract (frozen for 0.1.x)
+
+Callers reach durable state only through `Store`. A backend maps keys to its own layout and never
+leaks provider details; swapping memory for a filesystem, embedded database or PostgreSQL backend
+cannot change caller code.
+
+- **Logical keys only.** A `Key` is `(tenant, name)`; `name` is `/`-separated segments of
+  `A-Z a-z 0-9 . _ -`, at most 128 bytes per segment and 512 bytes per name. `.` and `..` segments
+  are refused, so a path-mapping backend stays traversal safe.
+- **Tenants are isolated.** Every `Key` carries its tenant and `list` never crosses tenants.
+- **Bounded reads.** `get(key, max_bytes)` fails `TooLarge` when the body is longer than the bound.
+  It never truncates. `max_bytes` is inclusive.
+- **Atomic writes with audit.** `put(key, bytes, audit, expect, max_bytes)` writes the body and its
+  `Audit { actor, at, reason }` completely or not at all. The facade reads no clock: the caller
+  supplies `at`, so replays are deterministic.
+- **Compare-and-set.** `Expect` is `Any`, `Missing` (no live record) or `Revision { rev }`. The
+  precondition is checked in the same atomic step as the write, so two workers claiming one step
+  cannot both win. A failed precondition fails `Conflict { expected, actual }` and changes nothing.
+- **Monotonic revisions.** Revisions start at 1 and only grow per key, including across delete.
+  Revision 0 means "no live record". `delete` requires the same `Expect` and returns the delete's
+  revision; the revision of a delete is never reused.
+- **Bounded lists.** `list(tenant, prefix, limit)` returns live `Summary { name, revision, len }`,
+  sorted by full key name, at most `limit`. `limit` 0 returns nothing.
+- **Normalized errors.** `Error` is the only failure surface: `NotFound`, `Conflict`, `TooLarge`,
+  `Malformed`, `Denied`, `Unavailable`, `Internal`. Malformed keys fail before any I/O.
+
+## Conformance
+
+Any backend proves itself with the same suite; the suite returns findings instead of failing, so one
+run reports every violation:
+
+```blood
+let fails: Vec<flow.store.Failure> = flow.store.check_store(mut my_backend)
+assert fails.len() == 0
+```
+
+`flow.store.Mem` is the reference backend and passes it; `store_check_tests.blood` keeps a
+deliberately lax backend that must fail, so the suite is itself tested. The findings are meant to
+feed `attest` evidence, not to be reformatted.
+
+## The run/step machine
+
+A run and each step share one `State`; the engine drives steps and a run's state is the join of its
+steps (`join_outcome`). The machine is pure (no clock, store or randomness), so it replays.
+
+`Pending → Running{1}` on `Start`; `Running{n}` can `Suspend` to `WaitingHuman{n}` (a human answer
+`Resume`s the same attempt), `Succeed` to `Completed`, `Fail` to `Failed`, `Retry{attempt n+1}`,
+or `Cancel`. `Retry` resumes with `Due` (the engine only sends it once `not_before` has passed).
+Terminal states (`Completed`, `Failed`, `Cancelled`) accept nothing: a finished run is immutable and
+the audit trail records it. An illegal event fails `Illegal { from, event }` rather than being
+silently ignored.
+
+Fan-out: `join_outcome(.All | .Any | .FailFast, children)` returns `Pending`, `Completed` or
+`Failed`. `All` requires every child to complete and treats a cancelled child as a failure;
+`Any` completes on the first completed child; `FailFast` fails on a failed child but lets cancelled
+siblings go. An empty fan-out completes for `All`/`FailFast` and fails for `Any`.
+
+## Develop
+
+```sh
+blood check
+blood test
+blood lint
+```
 
 License: MIT (see LICENSE).

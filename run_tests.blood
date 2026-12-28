@@ -1,0 +1,135 @@
+namespace flow.run
+
+test "pending starts, runs and completes" {
+    let s0: State = .Pending
+    let s1: State = s0.apply(.Start)?
+    assert s1 == State.Running { attempt: 1 }
+    let s2: State = s1.apply(.Succeed)?
+    assert s2 == State.Completed
+    assert s2.is_terminal()
+    assert !s1.is_terminal()
+}
+
+test "a human wait resumes the same attempt" {
+    let s0: State = State.Running { attempt: 2 }
+    let s1: State = s0.apply(.Suspend)?
+    assert s1 == State.WaitingHuman { attempt: 2 }
+    assert s1.needs_human()
+    let s2: State = s1.apply(.Resume)?
+    assert s2 == State.Running { attempt: 2 }
+}
+
+test "a retry increments the attempt and due resumes it" {
+    let s0: State = State.Running { attempt: 1 }
+    let s1: State = s0.apply(.Retry { not_before: 500 })?
+    assert s1 == State.Retry { attempt: 2, not_before: 500 }
+    let s2: State = s1.apply(.Due)?
+    assert s2 == State.Running { attempt: 2 }
+}
+
+test "failure and cancellation are terminal" {
+    let s0: State = State.Running { attempt: 1 }
+    let s1: State = s0.apply(.Fail { reason: "backend down" })?
+    assert s1 == State.Failed { reason: "backend down" }
+    assert s1.is_terminal()
+    let s2: State = s0.apply(.Cancel { reason: "user" })?
+    assert s2 == State.Cancelled { reason: "user" }
+    assert s2.is_terminal()
+}
+
+test "terminal states reject every event" {
+    let terminals: Vec<State> = [
+        State.Completed,
+        State.Failed { reason: "boom" },
+        State.Cancelled { reason: "stop" },
+    ]
+    for t in terminals {
+        for ev in [
+            Event.Start,
+            Event.Suspend,
+            Event.Resume,
+            Event.Succeed,
+            Event.Fail { reason: "x" },
+            Event.Retry { not_before: 1 },
+            Event.Due,
+            Event.Cancel { reason: "y" },
+        ] {
+            assert rejected(t, ev)
+        }
+    }
+}
+
+test "events out of order are rejected" {
+    let pending: State = .Pending
+    for ev in [Event.Suspend, Event.Resume, Event.Succeed, Event.Due, Event.Fail { reason: "x" }] {
+        assert rejected(pending, ev)
+    }
+    let running: State = State.Running { attempt: 1 }
+    for ev in [Event.Start, Event.Resume, Event.Due] {
+        assert rejected(running, ev)
+    }
+    let waiting: State = State.WaitingHuman { attempt: 1 }
+    for ev in [
+        Event.Start,
+        Event.Suspend,
+        Event.Succeed,
+        Event.Retry { not_before: 1 },
+        Event.Due,
+    ] {
+        assert rejected(waiting, ev)
+    }
+    let retry: State = State.Retry { attempt: 2, not_before: 9 }
+    for ev in [
+        Event.Start,
+        Event.Suspend,
+        Event.Resume,
+        Event.Succeed,
+        Event.Fail { reason: "x" },
+        Event.Retry { not_before: 1 },
+    ] {
+        assert rejected(retry, ev)
+    }
+}
+
+test "join all requires every child to complete" {
+    let done: Vec<State> = [.Completed, .Completed]
+    let open: Vec<State> = [.Completed, .Running { attempt: 1 }]
+    let failed: Vec<State> = [.Completed, .Failed { reason: "boom" }]
+    let cancelled: Vec<State> = [.Completed, .Cancelled { reason: "stop" }]
+    assert join_outcome(.All, done) == Outcome.Completed
+    assert join_outcome(.All, open) == Outcome.Pending
+    assert join_outcome(.All, failed) == Outcome.Failed
+    assert join_outcome(.All, cancelled) == Outcome.Failed
+}
+
+test "join any needs one completed child" {
+    let one: Vec<State> = [.Running { attempt: 1 }, .Completed]
+    let doomed: Vec<State> = [.Failed { reason: "a" }, .Cancelled { reason: "b" }]
+    let open: Vec<State> = [.Failed { reason: "a" }, .WaitingHuman { attempt: 1 }]
+    assert join_outcome(.Any, one) == Outcome.Completed
+    assert join_outcome(.Any, doomed) == Outcome.Failed
+    assert join_outcome(.Any, open) == Outcome.Pending
+}
+
+test "join fail-fast ignores cancelled siblings" {
+    let cancelled: Vec<State> = [.Completed, .Cancelled { reason: "stop" }]
+    let failed: Vec<State> = [.Completed, .Failed { reason: "boom" }]
+    assert join_outcome(.FailFast, cancelled) == Outcome.Completed
+    assert join_outcome(.FailFast, failed) == Outcome.Failed
+}
+
+test "empty fan-out joins" {
+    let none: Vec<State> = []
+    assert join_outcome(.All, none) == Outcome.Completed
+    assert join_outcome(.FailFast, none) == Outcome.Completed
+    assert join_outcome(.Any, none) == Outcome.Failed
+}
+
+priv fn rejected(s: State, ev: Event) -> bool {
+    try {
+        let _ = s.apply(ev)?
+        false
+    } catch {
+        Illegal { .. } => true,
+    }
+}
