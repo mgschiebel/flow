@@ -291,3 +291,161 @@ test "tenants cannot see each other's runs" {
     let seen: Vec<flow.audit.Event> = flow.audit.trail(mut s, "t1", "run-1", 10)?
     assert seen.len() == 3
 }
+
+priv fn judge_never(c: Claimed) -> Verdict {
+    Verdict.Fail { reason: "the handler must not run" }
+}
+
+priv fn judge_once(c: Claimed) -> Verdict {
+    match c.state {
+        .Running { attempt } => {
+            if attempt == 1 {
+                .Retry { reason: "first try fails" }
+            } else {
+                .Complete
+            }
+        }
+        _ => .Complete,
+    }
+}
+
+priv fn target(run: str, step: str) -> Target {
+    Target { run: run.clone(), step: step.clone() }
+}
+
+test "an empty run is empty, not complete" {
+    let s = run1()
+    let p: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert p.state == RunState.Empty
+    assert p.outcome == flow.run.Outcome.Pending
+    assert p.total == 0
+    assert !p.truncated
+}
+
+test "progress follows the steps through their states" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", target("run-1", "a"), "op", 100)?
+    let _ = enqueue(mut s, "t1", target("run-1", "b"), "op", 100)?
+    let p: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert p.state == RunState.Pending
+    assert p.outcome == flow.run.Outcome.Pending
+    assert p.pending == 2
+    let first: Claimed = match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => c,
+        _ => {
+            assert false
+            Claimed { run: "", step: "", state: .Pending, revision: 0, held: flow.lease.Held { lease: flow.lease.Lease { holder: "", epoch: 0, expires_at: 0 }, revision: 0 } }
+        }
+    }
+    let p: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert p.state == RunState.Running
+    assert p.running == 1
+    assert p.pending == 1
+    assert suspend(mut s, "t1", first, "check this", 110)?
+    let p: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert p.state == RunState.WaitingHuman
+    assert p.waiting_human == 1
+    assert resume(mut s, "t1", target("run-1", first.step), "writer", 120)?
+    match claim_next(mut s, "t1", "w1", 120, 50)? {
+        .Ours(c) => assert complete(mut s, "t1", c, 130)?,
+        _ => assert false,
+    }
+    // The ready queue is FIFO: the claim at 120 took b (due since 100), so a is still running.
+    let p: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert p.state == RunState.Running
+    assert p.completed == 1
+    assert p.running == 1
+    match claim_next(mut s, "t1", "w1", 130, 50)? {
+        .Ours(c) => assert complete(mut s, "t1", c, 140)?,
+        _ => assert false,
+    }
+    let p: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert p.state == RunState.Completed
+    assert p.outcome == flow.run.Outcome.Completed
+    assert p.completed == 2
+    assert p.total == 2
+}
+
+test "a failed step fails an All run while an Any run waits for its others" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", target("run-1", "a"), "op", 100)?
+    let _ = enqueue(mut s, "t1", target("run-1", "b"), "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => assert failed(mut s, "t1", c, "boom", 110)?,
+        _ => assert false,
+    }
+    let all: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert all.state == RunState.Failed
+    assert all.outcome == flow.run.Outcome.Failed
+    assert all.failed == 1
+    let any: Progress = progress(mut s, "t1", "run-1", .Any, 10)?
+    assert any.outcome == flow.run.Outcome.Pending
+    assert any.state == RunState.Pending
+}
+
+test "progress is bounded and says when it is truncated" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", target("run-1", "a"), "op", 100)?
+    let _ = enqueue(mut s, "t1", target("run-1", "b"), "op", 100)?
+    let _ = enqueue(mut s, "t1", target("run-1", "c"), "op", 100)?
+    let part: Progress = progress(mut s, "t1", "run-1", .All, 2)?
+    assert part.total == 2
+    assert part.truncated
+    let full: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert full.total == 3
+    assert !full.truncated
+}
+
+test "a cancelled step fences its worker and a fully cancelled run reports cancelled" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", target("run-1", "a"), "op", 100)?
+    let _ = enqueue(mut s, "t1", target("run-1", "b"), "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => {
+            assert cancel(mut s, "t1", target("run-1", c.step), "user stopped it", "writer", 110)?
+            assert !(complete(mut s, "t1", c, 120)?)
+        }
+        _ => assert false,
+    }
+    assert cancel(mut s, "t1", target("run-1", "b"), "user stopped it", "writer", 110)?
+    assert !(cancel(mut s, "t1", target("run-1", "b"), "again", "writer", 120)?)
+    let p: Progress = progress(mut s, "t1", "run-1", .All, 10)?
+    assert p.state == RunState.Cancelled
+    assert p.cancelled == 2
+    assert p.outcome == flow.run.Outcome.Failed
+}
+
+test "a duplicate delivery does not run the handler twice" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", target("run-1", "step-1"), "op", 100)?
+    // A first delivery applied the work and sealed the claim but never finished the step.
+    let wk: flow.store.Key = work_key("t1", "run-1", "step-1", 1)?
+    match flow.idem.begin(mut s, wk, "w1", 90)? {
+        .Began { revision } => assert flow.idem.finish(mut s, wk, revision, "w1", 95)?,
+        _ => assert false,
+    }
+    // The handler below would fail the step; it must never be called for this claim.
+    assert run_worker(mut s, "t1", "w1", 100, 50, 10, judge_never)? == 1
+    let done: flow.run.State = .Completed
+    assert step_of(mut s, "run-1", "step-1").state == done
+}
+
+test "a retry gets a fresh idempotency key" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", target("run-1", "step-1"), "op", 100)?
+    assert run_worker(mut s, "t1", "w1", 100, 50, 10, judge_once)? == 1
+    let waiting: flow.run.State = .Retry { attempt: 2, not_before: 1_100 }
+    assert step_of(mut s, "run-1", "step-1").state == waiting
+    // The first claim's record stays in progress, so a duplicate of it can never report "done".
+    match flow.idem.begin(mut s, work_key("t1", "run-1", "step-1", 1)?, "w2", 200)? {
+        .Busy { owner, .. } => assert owner == "w1",
+        _ => assert false,
+    }
+    assert run_worker(mut s, "t1", "w1", 1_100, 50, 10, judge_once)? == 1
+    let done: flow.run.State = .Completed
+    assert step_of(mut s, "run-1", "step-1").state == done
+    match flow.idem.begin(mut s, work_key("t1", "run-1", "step-1", 2)?, "w2", 2_000)? {
+        .Done => {}
+        _ => assert false,
+    }
+}

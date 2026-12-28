@@ -88,6 +88,45 @@ pub enum Enqueued {
     Raced,
 }
 
+/// A run's aggregate state, derived from its steps. Never stored: recompute after any step moves,
+/// exactly like the derived indexes in the story format.
+@derive(Copy, std.Eq, std.Show)
+pub enum RunState {
+    /// The run has no steps.
+    Empty,
+    /// Nothing is running and nothing finished: every step is still pending.
+    Pending,
+    /// At least one step is running or waiting to retry.
+    Running,
+    /// At least one step is parked for a human answer.
+    WaitingHuman,
+    /// Every step completed.
+    Completed,
+    /// The join policy failed: a failed or cancelled child under `All`, or nothing completed under
+    /// `Any`.
+    Failed,
+    /// Every step was cancelled.
+    Cancelled,
+}
+
+/// A run's steps aggregated. `retry` counts as running: the step will run again. `truncated` means
+/// the run has more steps than the `limit` passed to `progress`, so the counts describe its first
+/// `limit` steps.
+@derive(Copy, std.Show)
+pub struct Progress {
+    pub state: RunState
+    /// The join of the steps under the policy that was passed in; `Pending` for an empty run.
+    pub outcome: flow.run.Outcome,
+    pub total: u64
+    pub pending: u64
+    pub running: u64
+    pub waiting_human: u64
+    pub completed: u64
+    pub failed: u64
+    pub cancelled: u64
+    pub truncated: bool,
+}
+
 /// What a worker says about the step it just worked on.
 @derive(std.Show)
 pub enum Verdict {
@@ -302,15 +341,45 @@ pub fn run_worker<B: flow.store.Store>(
         let look: Look = claim_next(mut s, tenant, worker, now, ttl)?
         match look {
             .Ours(c) => {
-                let verdict: Verdict = handle(c)
-                let ok: bool = match verdict {
-                    .Complete => complete(mut s, tenant, c, now)?,
-                    .Fail { reason } => failed(mut s, tenant, c, reason, now)?,
-                    .Retry { reason } => retry(mut s, tenant, c, reason, now, policy)?,
-                    .Suspend { prompt } => suspend(mut s, tenant, c, prompt, now)?,
-                }
-                if ok {
-                    done += 1
+                // One idempotency record per claim: a duplicate delivery of this claim is answered
+                // from the record instead of applying the work twice.
+                let wk: flow.store.Key = work_key(tenant, c.run, c.step, c.held.lease.epoch)?
+                match flow.idem.begin(mut s, wk, worker, now)? {
+                    .Began { revision } => {
+                        let verdict: Verdict = handle(c)
+                        let ok: bool = match verdict {
+                            .Complete => {
+                                let landed: bool = complete(mut s, tenant, c, now)?
+                                if landed {
+                                    let _ = flow.idem.finish(mut s, wk, revision, worker, now)?
+                                }
+                                landed
+                            }
+                            .Fail { reason } => failed(mut s, tenant, c, reason, now)?,
+                            .Retry { reason } => retry(mut s, tenant, c, reason, now, policy)?,
+                            .Suspend { prompt } => suspend(mut s, tenant, c, prompt, now)?,
+                        }
+                        if ok {
+                            done += 1
+                        }
+                    }
+                    .Done => {
+                        // The work for this claim already landed: finish the step without running
+                        // the handler again.
+                        if complete(mut s, tenant, c, now)? {
+                            done += 1
+                        }
+                    }
+                    .Busy { .. } => {
+                        // Another delivery of the same claim is applying it; let it finish. If it
+                        // dies, the lease expires and a takeover runs under a new epoch.
+                    }
+                    .Raced => {
+                        races += 1
+                        if races > 3 {
+                            break
+                        }
+                    }
                 }
             }
             .Raced => {
@@ -323,6 +392,125 @@ pub fn run_worker<B: flow.store.Store>(
         }
     }
     done
+}
+
+/// Cancels a step that has not finished, whether or not a worker holds it: the worker's token is
+/// fenced out by the revision bump. `false` when the step is already terminal or does not exist.
+pub fn cancel<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    t: Target,
+    reason: str,
+    actor: str,
+    now: u64,
+) -> bool fails { flow.store.Error } {
+    let k: flow.store.Key = step_key(tenant, t.run, t.step)?
+    let .Some(entry) = s.get(k.clone(), MAX_BYTES)? else { return false }
+    let cur: Step = flow.record.decode<Step>(entry.bytes, "step")?
+    let next: flow.run.State = try {
+        flow.run.State.apply(cur.state, .Cancel { reason: reason.clone() })?
+    } catch {
+        flow.run.Illegal { .. } => return false,
+    }
+    let rec: Step = Step { run: cur.run.clone(), id: cur.id.clone(), state: next, owner: "" }
+    let rev: Option<u64> = try {
+        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "cancelled"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+    if rev is .None {
+        return false
+    }
+    let _ = record(mut s, tenant, t.run, now, actor, "cancelled", reason.clone())?
+    true
+}
+
+/// Aggregates a run's steps under a join policy, reading at most `limit` step records.
+pub fn progress<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    run: str,
+    join: flow.run.Join,
+    limit: u64,
+) -> Progress fails { flow.store.Error } {
+    let prefix: str = "steps/"
+    prefix.push(run)
+    prefix.push("/")
+    let items: Vec<flow.store.Summary> = s.list(tenant, prefix, std.u64.saturating_add(limit, 1))?
+    let truncated: bool = items.len() > limit
+    let n: u64 = if truncated { limit } else { items.len() }
+    let states: Vec<flow.run.State> = []
+    let seen: u64 = 0
+    for item in move items {
+        if seen >= n {
+            break
+        }
+        let k: flow.store.Key = flow.store.Key.new(tenant, item.name)
+        if s.get(k, MAX_BYTES)? is .Some(e) {
+            let rec: Step = flow.record.decode<Step>(e.bytes, "step")?
+            states.push(rec.state)
+        }
+        seen += 1
+    }
+    let total: u64 = states.len()
+    let pending: u64 = 0
+    let running: u64 = 0
+    let waiting: u64 = 0
+    let completed: u64 = 0
+    let failed_count: u64 = 0
+    let cancelled: u64 = 0
+    for st in states {
+        match st {
+            .Pending => pending += 1,
+            .Running { .. } => running += 1,
+            .Retry { .. } => running += 1,
+            .WaitingHuman { .. } => waiting += 1,
+            .Completed => completed += 1,
+            .Failed { .. } => failed_count += 1,
+            .Cancelled { .. } => cancelled += 1,
+        }
+    }
+    let outcome: flow.run.Outcome = if total == 0 { .Pending } else { flow.run.join_outcome(join, states) }
+    let state: RunState = if total == 0 {
+        .Empty
+    } else if cancelled == total {
+        .Cancelled
+    } else if outcome is .Failed {
+        .Failed
+    } else if waiting > 0 {
+        .WaitingHuman
+    } else if running > 0 {
+        .Running
+    } else if outcome is .Completed {
+        .Completed
+    } else {
+        .Pending
+    }
+    Progress {
+        state,
+        outcome,
+        total,
+        pending,
+        running,
+        waiting_human: waiting,
+        completed,
+        failed: failed_count,
+        cancelled,
+        truncated,
+    }
+}
+
+/// The idempotency key that guards one claim's work: one per `(run, step, lease epoch)`. A duplicate
+/// delivery of the same claim is deduplicated; a retry or a lease takeover runs again, because it is
+/// a new claim and the earlier attempt's outcome is unknown.
+pub fn work_key(tenant: str, run: str, step: str, epoch: u64) -> flow.store.Key fails { flow.store.Error } {
+    check_segment(run)?
+    check_segment(step)?
+    let name: str = "claim-"
+    std.text.push_u64(mut name, epoch)
+    let idem: flow.idem.Idem = flow.idem.Idem { run: run.clone(), step: step.clone(), name }
+    flow.idem.Idem.key(idem, tenant)?
 }
 
 /// The step record, if any. Useful for a reconciler and for callers that want the state only.

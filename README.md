@@ -20,7 +20,8 @@ for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
 | `retry.blood` | Deterministic backoff `Policy`, `not_before`, `due`. |
 | `timer.blood` | Time-ordered timers: `arm`, `due`, `take`, `cancel`. |
 | `audit.blood` | Append-only audit trail: `append`, `trail`, unique caller-assigned sequences. |
-| `engine.blood` | Composition: `enqueue`, `claim_next`, `heartbeat`, `complete`/`failed`/`retry`/`suspend`/`resume`, `run_worker`, `read_step`. |
+| `engine.blood` | Composition: `enqueue`, `claim_next`, `heartbeat`, `complete`/`failed`/`retry`/`suspend`/`resume`/`cancel`, `run_worker`, `progress`, `read_step`. |
+| `docs/postgres.md` | Feasibility of a Postgres/SQL backend behind the facade (investigated, not implemented). |
 
 Everything above sits on `Store` alone: no facade change was needed for leases, retries, timers,
 idempotency or the trail. All time is passed in by the caller (`now`, `at`, `Audit.at`), never read
@@ -135,7 +136,15 @@ engine rather than the caller. Keys inside one tenant: `runs/<run>`, `steps/<run
 - **`run_worker`** is one replayable pass: it claims due steps until `max_steps` or until nothing is
   claimable, applies a `Verdict` from the handler (`Complete`, `Fail`, `Retry`, `Suspend`), and
   returns how many were handled. `now` is fixed for the pass, so a retry it schedules is due only on
-  a later pass with a later clock.
+  a later pass with a later clock. Each claim is guarded by an idempotency record keyed
+  `(run, step, lease epoch)`: a duplicate delivery of the same claim finds `Done` and finishes the
+  step without running the handler again, and a retry or takeover gets a fresh key because it is a
+  new claim.
+- **Run state is derived, never stored.** `progress(tenant, run, join, limit)` aggregates the steps
+  into `Progress { state, outcome, counts, truncated }`: `RunState` is `Empty`, `Pending`, `Running`,
+  `WaitingHuman`, `Completed`, `Failed` or `Cancelled`, and `outcome` is the `join_outcome` policy
+  result. It reads at most `limit` step records and sets `truncated` when the run has more. `cancel`
+  moves any unfinished step to `Cancelled` and fences out a worker holding it.
 - **Crash ordering.** Timers are armed *before* the transition they announce, and the lease is
   released only after the transition wins, so a crash cannot lose a step. The audit event is
   appended after the transition: a crash between the two leaves a skipped sequence in the trail,
