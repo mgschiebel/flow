@@ -34,4 +34,7 @@ Rules:
 - Tests live in sibling `*_tests.blood` files. New non-trivial logic needs a test.
 - `examples/worker/` must keep depending only on published tags, never on `../..`: it is the
   consumability check for the release.
+- SQL that is meant to be portable must also pass `store-sql/ci/pg-conformance.sh` (real Postgres).
+  SQLite alone does not prove dialect neutrality: passing a number into a text function is the kind
+  of thing only PostgreSQL rejects.
 - Never report green without the command output. Report failures and skipped checks honestly.

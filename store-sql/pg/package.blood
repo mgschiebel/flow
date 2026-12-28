@@ -1,0 +1,21 @@
+Package {
+    name: "pgconformance"
+    version: "0.1.0"
+    entry: "pgconformance.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "flow", source: .Git { url: "https://github.com/mgschiebel/flow.git", tag: "v0.5.0" } }
+        Dep {
+            name: "flowdb"
+            source: .Git { url: "https://github.com/mgschiebel/flow.git", tag: "v0.5.1", path: "store-sql" }
+            caps: [.Clock, .Db, .Fs, .Stdio]
+        }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["flowdb", "sql"], caps: [.Clock] }
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

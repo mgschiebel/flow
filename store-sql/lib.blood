@@ -139,16 +139,18 @@ pub layer Records: flow.store.Store needs { sql.Db } {
     }
 
     fn list(tenant: str, prefix: str, limit: u64) -> Vec<flow.store.Summary> fails { flow.store.Error } {
+        // The prefix is bound twice: `substr(name, 1, length($2)) = $3` keeps the length argument a
+        // text function instead of an INT8 bind, which PostgreSQL refuses to resolve as `substr`.
         let params: Vec<sql.Val> = [
             sql.Val.Text(tenant.clone()),
-            sql.Val.Int(limit_i64(prefix.len())),
+            sql.Val.Text(prefix.clone()),
             sql.Val.Text(prefix.clone()),
             sql.Val.Int(limit_i64(limit)),
         ]
         let rows: Vec<Row> = try {
             sql.query_as<Row>(
                 "SELECT name, revision, length(body) AS len FROM flow_records
-                  WHERE tenant = $1 AND substr(name, 1, $2) = $3 AND live = 1
+                  WHERE tenant = $1 AND substr(name, 1, length($2)) = $3 AND live = 1
                   ORDER BY name LIMIT $4",
                 params,
             )?

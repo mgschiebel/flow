@@ -1,6 +1,6 @@
 Package {
     name: "flowdb"
-    version: "0.1.0"
+    version: "0.1.1"
     // The adapter's own code uses only `sql.Db` (a call to anything else would need `needs` here and
     // would not compile). `Clock` comes from the `sql` edge; `Fs`/`Stdio` only from the SQLite test
     // provider (bsqlite), which the grant below names.

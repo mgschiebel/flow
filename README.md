@@ -181,7 +181,14 @@ provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), flow
 
 `sql.sqlite.Open(path, options)` (or `sql.sqlite.Memory`) swaps the provider without touching the
 engine. The adapter passes `flow.store.check_store` in `store-sql/tests.blood` against in-memory
-SQLite, which is what local CI runs. Design notes and the Postgres mapping: `docs/postgres.md`.
+SQLite, and `store-sql/pg/` runs the same contract plus an enqueue/claim/complete flow on a real
+Postgres:
+
+```sh
+cd store-sql && sh ci/pg-conformance.sh     # starts postgres:17-alpine in podman or docker
+```
+
+Design notes and the Postgres mapping: `docs/postgres.md`.
 
 ## Consumer example
 

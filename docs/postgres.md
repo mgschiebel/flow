@@ -138,5 +138,14 @@ Two scratch packages were used, and both pass `blood check`:
 4. dialect notes learned the hard way: `sql` binds placeholders positionally on SQLite, so `$1..$n`
    must ascend through the statement text — that is why every update sets before it filters.
 
-Still to do: run the suite against a real `sql.pg` pool (needs a Postgres in local CI), and decide
-whether the adapter gets its own repository once it has consumers.
+Live Postgres (v0.5.1): `store-sql/pg/` is a `pgconformance` binary and `store-sql/ci/pg-conformance.sh`
+starts `postgres:17-alpine` and runs the whole contract plus an enqueue → claim → complete flow
+through a `sql.pg` pool. The first live run found one SQL portability bug the SQLite suite could not:
+
+- `substr(name, 1, $2)` with `$2` bound as `sql.Val.Int` becomes `substr(text, bigint, bigint)` in
+  PostgreSQL, which does not resolve and surfaces as `sql.Error.Usage` (server error class mapped to
+  Usage) — `flow.engine.claim_next` failed on the timer/list path because of it. The portable form
+  binds the prefix twice: `substr(name, 1, length($2)) = $3`. Anything that passes a number into a
+  text function must go through `length(...)`, not a bound integer.
+
+Still to do: decide whether the adapter gets its own repository once it has consumers.

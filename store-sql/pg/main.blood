@@ -1,0 +1,82 @@
+namespace pgconformance
+
+// The live-Postgres conformance run for `flowdb`. The in-memory SQLite suite in
+// `store-sql/tests.blood` proves the SQL logic; this proves the same layer on a real server: real
+// BYTEA, real function resolution, a real pool.
+//
+// It runs two things and prints every violation instead of stopping at the first:
+//   1. `flow.store.check_store()` — the full facade contract;
+//   2. a queue flow — enqueue, claim, complete, derived progress, audit trail.
+//
+// `FLOW_PG_URL` names the database, e.g. postgres://user:pass@127.0.0.1:55432/db.
+// Runs against the released tag, so it also proves the published adapter is consumable.
+
+fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${text}\n")? }
+}
+
+fn check(label: str, ok: bool, mut failures: u64) -> u64 needs { std.sys.Stdio } {
+    if ok {
+        say("ok   $label")
+        failures
+    } else {
+        say("FAIL $label")
+        failures + 1
+    }
+}
+
+pub fn main() -> u8 fails { pg.Error, flow.store.Error, sql.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let url: str = match std.sys.Env.var("FLOW_PG_URL") {
+            .Some(v) => v.trim().clone(),
+            .None => {
+                say("pg-conformance: FLOW_PG_URL names the Postgres database to check")
+                return 1
+            }
+        }
+        let config: pg.Config = pg.Config.from_url(url)?
+        provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(config)) } {
+            provide { flowdb.Records } {
+                flowdb.create_schema()?
+                let failures: u64 = 0
+                failures = contract_checks(mut failures)?
+                failures = queue_checks(mut failures)?
+                if failures > 0 {
+                    say("${failures} check(s) failed on Postgres")
+                    return 1
+                }
+                say("postgres conformance ok")
+                0
+            }
+        }
+    }
+}
+
+fn contract_checks(mut failures: u64) -> u64 needs { flow.store.Store, std.sys.Stdio } {
+    let found: Vec<flow.store.Failure> = flow.store.check_store()
+    for f in found {
+        say("FAIL ${f.case}: ${f.check} (${f.detail})")
+    }
+    check("the store contract holds", found.len() == 0, mut failures)
+}
+
+fn queue_checks(mut failures: u64) -> u64 needs { flow.store.Store, std.sys.Stdio } {
+    let target: flow.engine.Target = flow.engine.Target { run: "pg-run", step: "turn" }
+    let queued: flow.engine.Enqueued = flow.engine.enqueue("pg-check", target, "ci", 1_000)?
+    failures = check("enqueue adds the step", queued is .Added { .. }, mut failures)
+    let claimed: flow.engine.Look = flow.engine.claim_next("pg-check", "ci-worker", 1_001, 60_000)?
+    let ours: bool = claimed is .Ours(_)
+    failures = check("a worker claims the step", ours, mut failures)
+    if claimed is .Ours(claim) {
+        failures = check("the step completes", flow.engine.complete("pg-check", claim, 1_002)?, mut failures)
+        let p: flow.engine.Progress = flow.engine.progress("pg-check", "pg-run", .All, 10)?
+        failures = check("the run is completed", p.state == flow.engine.RunState.Completed, mut failures)
+        let trail: Vec<flow.audit.Event> = flow.audit.trail("pg-check", "pg-run", 20)?
+        failures = check("the trail records the run", trail.len() >= 3, mut failures)
+        failures = check("the trail starts with the enqueue", match trail.get_cloned(0) {
+            .Some(first) => first.kind == "enqueued",
+            .None => false,
+        }, mut failures)
+    }
+    failures
+}
