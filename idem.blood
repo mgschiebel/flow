@@ -1,0 +1,93 @@
+namespace flow.idem
+
+// Idempotency keys for steps: a worker that retries must not apply its effect twice. The record is
+// one key, created only when missing (`flow.store.Expect.Missing`), so exactly one worker sees `Began` for a
+// key; everybody else learns whether it is still running or already done.
+//
+// The record deliberately does not store the result: the step record does, and this record only
+// answers "was this effect already applied?". That keeps it tiny and free of payload churn.
+
+pub const MAX_BYTES: u64 = 4_096
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum Phase {
+    Running,
+    Done,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Record {
+    pub owner: str
+    pub at: u64
+    pub phase: Phase,
+}
+
+@derive(std.Show)
+pub enum Start {
+    /// We own the effect and should apply it.
+    Began { revision: u64 },
+    /// Another worker is applying it right now.
+    Busy { owner: str, at: u64 },
+    /// The effect was already applied; do not apply it again.
+    Done,
+    /// The record changed under us; call `begin` again.
+    Raced,
+}
+
+/// The identity of one idempotent effect: a step's effect inside a run. Grouping the parts keeps
+/// call sites from transposing run and step, which would silently merge two keys.
+pub struct Idem {
+    pub run: str
+    pub step: str
+    /// What the effect is, for example "apply" or "render".
+    pub name: str,
+}
+
+/// The conventional idempotency key for one effect: `idem/<run>/<step>/<name>`.
+pub fn Idem.key(i: Idem, tenant: str) -> flow.store.Key fails { flow.store.Error } {
+    let name: str = "idem/"
+    name.push(i.run)
+    name.push("/")
+    name.push(i.step)
+    name.push("/")
+    name.push(i.name)
+    let k: flow.store.Key = flow.store.Key.new(tenant, name)
+    flow.store.Key.check(k)?
+    k
+}
+
+/// Claims the idempotency key for `owner`. Only one caller ever gets `Began` for a key.
+pub fn begin<B: flow.store.Store>(mut s: B, key: flow.store.Key, owner: str, now: u64) -> Start fails { flow.store.Error } {
+    let rec: Record = Record { owner: owner.clone(), at: now, phase: .Running }
+    let first: Option<u64> = try {
+        .Some(s.put(key, flow.record.encode(rec), flow.store.Audit.new(owner, now, "idem-began"), .Missing, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+    if first is .Some(revision) {
+        return .Began { revision }
+    }
+    existing(mut s, key)?
+}
+
+/// Marks an in-progress key done. `false` means it is not ours any more, or it is gone.
+pub fn finish<B: flow.store.Store>(mut s: B, key: flow.store.Key, revision: u64, owner: str, now: u64) -> bool fails { flow.store.Error } {
+    let rec: Record = Record { owner: owner.clone(), at: now, phase: .Done }
+    try {
+        let _ = s.put(key, flow.record.encode(rec), flow.store.Audit.new(owner, now, "idem-finished"), .Revision { rev: revision }, MAX_BYTES)?
+        true
+    } catch {
+        flow.store.Error.Conflict { .. } => false,
+        _ => ?,
+    }
+}
+
+priv fn existing<B: flow.store.Store>(mut s: B, key: flow.store.Key) -> Start fails { flow.store.Error } {
+    let .Some(e) = s.get(key, MAX_BYTES)? else { return .Raced }
+    let rec: Record = flow.record.decode<Record>(e.bytes, "idempotency record")?
+    match rec.phase {
+        .Done => .Done,
+        .Running => .Busy { owner: rec.owner, at: rec.at },
+    }
+}

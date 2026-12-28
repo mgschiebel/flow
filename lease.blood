@@ -1,0 +1,119 @@
+namespace flow.lease
+
+// Worker leases on top of `flow.store`: no facade change, no new keys. A lease is one record and
+// its store revision is the compare-and-set token, so a claim, a steal, a renewal and a release are
+// each a single atomic write. `epoch` is the fencing token: it only grows, so a worker that lost
+// its lease can be told apart from the worker that holds the resource now.
+//
+// All times are supplied by the caller (`now`), never read from a clock, so every decision here is
+// replayable. `ttl` is in milliseconds and must be positive.
+
+/// Longest lease record read or written. Lease records are small by construction.
+pub const MAX_BYTES: u64 = 1_024
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Lease {
+    pub holder: str
+    /// Monotonic claim counter for this resource: the fencing token.
+    pub epoch: u64
+    /// The lease is free again when `expires_at <= now`.
+    pub expires_at: u64
+}
+
+/// A lease plus the store revision that currently holds it.
+@derive(std.Eq, std.Show)
+pub struct Held {
+    pub lease: Lease
+    pub revision: u64
+}
+
+@derive(std.Show)
+pub enum Claim {
+    /// The lease is ours until `expires_at`; `revision` is the token for renew and release.
+    Acquired { lease: Lease, revision: u64 },
+    /// Someone else holds a live lease.
+    Busy { lease: Lease },
+    /// Another claimant won the race; read again to see who holds it.
+    Raced,
+}
+
+/// Takes the lease for `holder` until `now + ttl`, immediately when it is missing or expired,
+/// otherwise reports the holder. Stealing an expired lease bumps `epoch`.
+pub fn claim<B: flow.store.Store>(mut s: B, key: flow.store.Key, holder: str, now: u64, ttl: u64) -> Claim fails { flow.store.Error } {
+    if ttl == 0 {
+        fail flow.store.Error.Malformed { reason: "lease ttl must be at least 1ms" }
+    }
+    let expires_at: u64 = std.u64.saturating_add(now, ttl)
+    let current: Option<flow.store.Entry> = s.get(key, MAX_BYTES)?
+    if current is .Some(e) {
+        let lease: Lease = flow.record.decode<Lease>(e.bytes.clone(), "lease")?
+        if lease.expires_at > now {
+            return .Busy { lease }
+        }
+        let next: Lease = Lease {
+            holder: holder.clone(),
+            epoch: std.u64.saturating_add(lease.epoch, 1),
+            expires_at,
+        }
+        let rev: Option<u64> = put_lease(mut s, key, next.clone(), .Revision { rev: e.revision }, holder, now, "lease-stolen")?
+        if rev is .Some(revision) {
+            return .Acquired { lease: next, revision }
+        }
+        return .Raced
+    }
+    let lease: Lease = Lease { holder: holder.clone(), epoch: 1, expires_at }
+    let rev: Option<u64> = put_lease(mut s, key, lease.clone(), .Missing, holder, now, "lease-claimed")?
+    if rev is .Some(revision) {
+        return .Acquired { lease, revision }
+    }
+    .Raced
+}
+
+/// Extends a lease to `now + ttl`, keeping holder and epoch. `None` means it is no longer ours: it
+/// was stolen, released, or somebody else wrote in between. Renewal is a pure compare-and-set, so a
+/// late renew cannot resurrect a lease that was already taken over.
+pub fn renew<B: flow.store.Store>(mut s: B, key: flow.store.Key, held: Held, now: u64, ttl: u64) -> Option<Held> fails { flow.store.Error } {
+    if ttl == 0 {
+        fail flow.store.Error.Malformed { reason: "lease ttl must be at least 1ms" }
+    }
+    let next: Lease = Lease {
+        holder: held.lease.holder.clone(),
+        epoch: held.lease.epoch,
+        expires_at: std.u64.saturating_add(now, ttl),
+    }
+    let rev: Option<u64> = put_lease(mut s, key, next.clone(), .Revision { rev: held.revision }, held.lease.holder, now, "lease-renewed")?
+    if rev is .Some(revision) {
+        return .Some(Held { lease: next, revision })
+    }
+    .None
+}
+
+/// Gives the lease back by expiring it now. The epoch is kept, so the next claim gets a new one.
+/// `false` means it was no longer ours.
+pub fn release<B: flow.store.Store>(mut s: B, key: flow.store.Key, held: Held, now: u64) -> bool fails { flow.store.Error } {
+    let next: Lease = Lease { holder: held.lease.holder.clone(), epoch: held.lease.epoch, expires_at: now }
+    let rev: Option<u64> = put_lease(mut s, key, next, .Revision { rev: held.revision }, held.lease.holder, now, "lease-released")?
+    rev is .Some(_)
+}
+
+/// True when `now` is at or past the lease's expiry.
+pub fn Lease.expired(l: Lease, now: u64) -> bool {
+    l.expires_at <= now
+}
+
+priv fn put_lease<B: flow.store.Store>(
+    mut s: B,
+    key: flow.store.Key,
+    lease: Lease,
+    expect: flow.store.Expect,
+    holder: str,
+    now: u64,
+    reason: str,
+) -> Option<u64> fails { flow.store.Error } {
+    try {
+        .Some(s.put(key, flow.record.encode(lease.clone()), flow.store.Audit.new(holder, now, reason), expect, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+}

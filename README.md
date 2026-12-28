@@ -14,6 +14,16 @@ for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
 | `store_mem.blood` | The in-memory backend, reference implementation of `Store`. |
 | `store_check.blood` | `check_store`: the conformance suite every backend must pass. |
 | `run.blood` | The run/step state machine (`State`, `Event`, `State.apply`), terminals, and the fan-out join (`Join`, `join_outcome`). |
+| `record.blood` | JSON record codec; bad bytes or bad JSON fail `Malformed`, never a JSON error. |
+| `lease.blood` | Worker leases: `claim`, `renew`, `release`, fencing `epoch`, expiry. |
+| `idem.blood` | Idempotency keys for step effects: `begin`, `finish`. |
+| `retry.blood` | Deterministic backoff `Policy`, `not_before`, `due`. |
+| `timer.blood` | Time-ordered timers: `arm`, `due`, `take`, `cancel`. |
+| `audit.blood` | Append-only audit trail: `append`, `trail`, unique caller-assigned sequences. |
+
+Everything above sits on `Store` alone: no facade change was needed for leases, retries, timers,
+idempotency or the trail. All time is passed in by the caller (`now`, `at`, `Audit.at`), never read
+from a clock, so every decision replays.
 
 ## The storage contract (frozen for 0.1.x)
 
@@ -71,6 +81,36 @@ Fan-out: `join_outcome(.All | .Any | .FailFast, children)` returns `Pending`, `C
 `Failed`. `All` requires every child to complete and treats a cancelled child as a failure;
 `Any` completes on the first completed child; `FailFast` fails on a failed child but lets cancelled
 siblings go. An empty fan-out completes for `All`/`FailFast` and fails for `Any`.
+
+## Leases, retries, timers, idempotency, audit (0.2.x)
+
+All built on `Store` compare-and-set; each operation is one atomic write, and a lost race is a
+normal answer rather than an exception.
+
+- **Leases** (`flow.lease`): one record per resource, its store revision is the CAS token, `epoch`
+  only grows and is the fencing token. `claim` takes a missing or expired lease and fails a live one
+  as `Busy`; stealing an expired lease bumps the epoch. Expiry is inclusive
+  (`expires_at <= now`). `renew` and `release` are pure CAS on the revision: `None`/`false` means
+  the lease is no longer ours (stolen, released or overwritten). A late renew cannot resurrect a
+  lease that was taken over, but it does keep one that merely grew stale with nobody else claiming
+  it. `ttl` 0 is refused.
+- **Idempotency** (`flow.idem`): one record per effect, created only with `Expect.Missing`, so
+  exactly one worker sees `Began`; a later caller sees `Busy { owner, at }` or `Done`. `finish`
+  marks it done and is CAS on the revision. The record does not store results: the step record does.
+  The key is `idem/<run>/<step>/<name>` via `Idem.key`.
+- **Retries** (`flow.retry`): `Policy { base_ms, factor, max_ms }` (default 1s doubling to 60s),
+  saturating, no jitter (the engine may add seeded jitter before writing `not_before`, so replay
+  stays exact). `not_before(failed_attempt, now)` and `due(state, now)`; only `Retry` states have a
+  timer.
+- **Timers** (`flow.timer`): keys are `timers/<20-digit at>/<id>`, so `list` comes back in fire
+  order and `due(tenant, now, limit)` reads only bodies it may fire and stops at the first future
+  timer. `take` fires exactly once (CAS delete); a second taker gets `false`. Arming the same id at
+  the same time twice returns `None`; a different time is a separate timer (arm the new one, cancel
+  the old key). Payload is opaque.
+- **Audit trail** (`flow.audit`): append-only events keyed `audit/<run>/<20-digit seq>`, so a trail
+  reads back in order. Sequences are caller-assigned and unique per run; a duplicate fails
+  `Conflict`, which is how a double transition shows up. `Event { seq, at, actor, kind, detail }` is
+  what `attest` can seal; the store's own `Audit` metadata stays as the last-writer record.
 
 ## Develop
 

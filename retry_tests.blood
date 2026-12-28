@@ -1,0 +1,42 @@
+namespace flow.retry
+
+test "delay grows by the factor and caps" {
+    let p: Policy = Policy { base_ms: 100, factor: 2, max_ms: 1_000 }
+    assert p.delay(1) == 100
+    assert p.delay(2) == 200
+    assert p.delay(3) == 400
+    assert p.delay(4) == 800
+    assert p.delay(5) == 1_000
+    assert p.delay(40) == 1_000
+    assert p.delay(0) == 100
+}
+
+test "delay saturates instead of overflowing" {
+    let p: Policy = Policy { base_ms: 1_000_000_000_000_000_000, factor: 65_535, max_ms: std.u64.MAX }
+    assert p.delay(2) == std.u64.MAX
+    assert p.delay(50) == std.u64.MAX
+}
+
+test "the default policy is one second doubling to a minute" {
+    let p: Policy = Policy.default()
+    assert p.base_ms == 1_000
+    assert p.delay(1) == 1_000
+    assert p.delay(2) == 2_000
+    assert p.delay(6) == 32_000
+    assert p.delay(7) == 60_000
+}
+
+test "not_before adds the delay and saturates" {
+    let p: Policy = Policy { base_ms: 1_000, factor: 2, max_ms: 60_000 }
+    assert p.not_before(1, 5_000) == 6_000
+    assert p.not_before(3, 0) == 4_000
+    assert p.not_before(1, std.u64.MAX) == std.u64.MAX
+}
+
+test "due only matches an elapsed retry timer" {
+    let r: flow.run.State = .Retry { attempt: 2, not_before: 500 }
+    assert due(r, 500)
+    assert !due(r, 499)
+    assert !due(flow.run.State.Pending, 0)
+    assert !due(flow.run.State.Completed, std.u64.MAX)
+}

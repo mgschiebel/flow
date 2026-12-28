@@ -1,0 +1,51 @@
+namespace flow.retry
+
+// Retry timing is pure arithmetic: no clock, no store, no randomness. The engine asks for a delay
+// and writes the resulting `not_before` into the step record; `flow.run` turns `not_before` into a
+// `Due` event only once the clock passes it, so a replay produces the same schedule.
+
+/// Exponential backoff. There is no jitter: jitter needs a seed, and adding it here would make the
+/// schedule unreplayable. The engine adds jitter (from its own seeded source) before storing
+/// `not_before` when it wants it.
+@derive(Copy, std.Eq, std.Show)
+pub struct Policy {
+    /// Delay before the first retry, in milliseconds.
+    pub base_ms: u64
+    /// Multiplier per further retry.
+    pub factor: u32
+    /// Upper bound for any single delay.
+    pub max_ms: u64
+}
+
+pub fn Policy.default() -> Policy {
+    Policy { base_ms: 1_000, factor: 2, max_ms: 60_000 }
+}
+
+/// Delay before `attempt`, where 1 is the first retry (after attempt 1 failed). Grows by `factor`,
+/// caps at `max_ms`, and saturates instead of overflowing. `attempt` 0 is treated as 1.
+pub fn Policy.delay(p: Policy, attempt: u32) -> u64 {
+    let n: u32 = if attempt == 0 { 1 } else { attempt }
+    let d: u64 = if p.base_ms > p.max_ms { p.max_ms } else { p.base_ms }
+    let i: u32 = 1
+    while i < n {
+        if d >= p.max_ms {
+            break
+        }
+        d = std.u64.saturating_mul(d, p.factor.to_u64())
+        i += 1
+    }
+    if d > p.max_ms { p.max_ms } else { d }
+}
+
+/// The `not_before` for the retry that follows a failed attempt, given `now`.
+pub fn Policy.not_before(p: Policy, failed_attempt: u32, now: u64) -> u64 {
+    std.u64.saturating_add(now, p.delay(failed_attempt))
+}
+
+/// True when a retry timer has come due. Any other state has no timer to wait for.
+pub fn due(s: flow.run.State, now: u64) -> bool {
+    match s {
+        .Retry { not_before, .. } => not_before <= now,
+        _ => false,
+    }
+}

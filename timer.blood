@@ -1,0 +1,106 @@
+namespace flow.timer
+
+// Timers on top of `flow.store`: no facade change. A timer's key carries its fire time as a
+// 20-digit decimal segment, so a store list already comes back in fire order and `due` reads only
+// the bodies it may fire. Firing is a compare-and-set delete, so a timer fires at most once even
+// when several workers see it at the same moment.
+//
+// Times are caller-supplied milliseconds, so scheduling is replayable.
+
+pub const MAX_BYTES: u64 = 65_536
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Timer {
+    pub id: str
+    /// Fire time in milliseconds.
+    pub at: u64
+    /// Opaque: a payload the engine hands back when the timer fires.
+    pub payload: str,
+}
+
+/// A timer that is due now, plus the revision that fires it.
+pub struct Due {
+    pub key: flow.store.Key
+    pub revision: u64
+    pub timer: Timer
+}
+
+/// The store key for one timer, `timers/<20-digit at>/<id>`. The same id at a different time is a
+/// different timer: re-arming means `arm` the new time and `cancel` the old key.
+pub fn key(tenant: str, at: u64, id: str) -> flow.store.Key fails { flow.store.Error } {
+    let name: str = "timers/"
+    pad20(mut name, at)
+    name.push("/")
+    name.push(id)
+    let k: flow.store.Key = flow.store.Key.new(tenant, name)
+    flow.store.Key.check(k)?
+    k
+}
+
+/// Schedules a timer once. `None` means this exact timer (same id at the same time) already exists.
+pub fn arm<B: flow.store.Store>(mut s: B, tenant: str, timer: Timer, audit: flow.store.Audit) -> Option<u64> fails { flow.store.Error } {
+    let k: flow.store.Key = key(tenant, timer.at, timer.id)?
+    try {
+        .Some(s.put(k, flow.record.encode(timer.clone()), audit, .Missing, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Timers due at `now`, oldest first, at most `limit`, reading at most `limit` bodies.
+pub fn due<B: flow.store.Store>(mut s: B, tenant: str, now: u64, limit: u64) -> Vec<Due> fails { flow.store.Error } {
+    let items: Vec<flow.store.Summary> = s.list(tenant, "timers/", limit)?
+    let out: Vec<Due> = []
+    for item in move items {
+        let at: u64 = at_of(item.name)?
+        if at > now {
+            break
+        }
+        let k: flow.store.Key = flow.store.Key.new(tenant, item.name)
+        let .Some(e) = s.get(k.clone(), MAX_BYTES)? else { continue }
+        let timer: Timer = flow.record.decode<Timer>(e.bytes, "timer")?
+        out.push(Due { key: k, revision: e.revision, timer })
+    }
+    out
+}
+
+/// Fires a due timer exactly once by deleting it only if it is still at the revision we read.
+/// `false` means another worker already fired or cancelled it.
+pub fn take<B: flow.store.Store>(mut s: B, due: Due, audit: flow.store.Audit) -> bool fails { flow.store.Error } {
+    cancel(mut s, due.key, due.revision, audit)?
+}
+
+/// Cancels a scheduled timer. `false` means it was already fired, cancelled or replaced.
+pub fn cancel<B: flow.store.Store>(mut s: B, key: flow.store.Key, revision: u64, audit: flow.store.Audit) -> bool fails { flow.store.Error } {
+    try {
+        s.delete(key, .Revision { rev: revision }, audit)?
+        true
+    } catch {
+        flow.store.Error.Conflict { .. } => false,
+        flow.store.Error.NotFound => false,
+        _ => ?,
+    }
+}
+
+priv fn pad20(mut out: str, v: u64) {
+    let digits: str = ""
+    std.text.push_u64(mut digits, v)
+    let pad: u64 = 20 - digits.len()
+    for i in 0..pad {
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+priv fn at_of(name: str) -> u64 fails { flow.store.Error } {
+    let segs: Vec<str> = name.split("/")
+    if segs.len() < 3 {
+        fail flow.store.Error.Malformed { reason: "timer name has no time segment" }
+    }
+    try {
+        std.num.parse_u64(segs[1])?
+    } catch {
+        _ => fail flow.store.Error.Malformed { reason: "timer name has a bad time segment" }
+    }
+}

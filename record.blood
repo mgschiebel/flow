@@ -1,0 +1,24 @@
+namespace flow.record
+
+// Records are JSON: deterministic field order, forward compatible, and readable in an audit. They
+// are engine internals (never shown to an agent), so clarity beats compactness.
+//
+// Every decode normalizes bad bytes or bad JSON to `Malformed`, so a corrupt record surfaces as a
+// backend-shaped failure instead of a JSON error escaping into engine callers.
+
+pub fn encode<T: std.Json>(move value: T) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(value))
+}
+
+pub fn decode<T: std.Json>(bytes: Vec<u8>, what: str) -> T fails { flow.store.Error } {
+    let text: str = try {
+        bytes.to_str()?
+    } catch {
+        _ => fail flow.store.Error.Malformed { reason: "stored record is not utf-8: $what" }
+    }
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        _ => fail flow.store.Error.Malformed { reason: "stored record is not valid JSON: $what" }
+    }
+}

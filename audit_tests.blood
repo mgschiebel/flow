@@ -1,0 +1,65 @@
+namespace flow.audit
+
+priv fn event(seq: u64, at: u64, kind: str) -> Event {
+    Event { seq, at, actor: "w1", kind: kind.clone(), detail: "d" }
+}
+
+test "append and read in order" {
+    let store = flow.store.Mem.new()
+    let _ = append(mut store, "t1", "run-1", event(1, 100, "started"))?
+    let _ = append(mut store, "t1", "run-1", event(2, 110, "claimed"))?
+    let seen: Vec<Event> = trail(mut store, "t1", "run-1", 10)?
+    assert seen.len() == 2
+    if seen.len() == 2 {
+        assert seen[0].kind == "started"
+        assert seen[0].seq == 1
+        assert seen[0].at == 100
+        assert seen[0].actor == "w1"
+        assert seen[1].kind == "claimed"
+        assert seen[1].seq == 2
+    }
+}
+
+test "out-of-order appends read back in sequence order" {
+    let store = flow.store.Mem.new()
+    let _ = append(mut store, "t1", "run-1", event(2, 110, "claimed"))?
+    let _ = append(mut store, "t1", "run-1", event(1, 100, "started"))?
+    let seen: Vec<Event> = trail(mut store, "t1", "run-1", 10)?
+    assert seen.len() == 2
+    if seen.len() == 2 {
+        assert seen[0].seq == 1
+        assert seen[1].seq == 2
+    }
+}
+
+test "a duplicate sequence is refused" {
+    let store = flow.store.Mem.new()
+    let _ = append(mut store, "t1", "run-1", event(1, 100, "started"))?
+    let dup: bool = try {
+        let _ = append(mut store, "t1", "run-1", event(1, 120, "again"))?
+        false
+    } catch {
+        flow.store.Error.Conflict { .. } => true,
+        e => {
+            dbg(e)
+            false
+        }
+    }
+    assert dup
+}
+
+test "runs are separate and the trail is bounded" {
+    let store = flow.store.Mem.new()
+    let _ = append(mut store, "t1", "run-1", event(1, 100, "started"))?
+    let _ = append(mut store, "t1", "run-1", event(2, 110, "claimed"))?
+    let _ = append(mut store, "t1", "run-1", event(3, 120, "completed"))?
+    let _ = append(mut store, "t1", "run-2", event(1, 130, "started"))?
+    assert trail(mut store, "t1", "run-1", 2)?.len() == 2
+    let other: Vec<Event> = trail(mut store, "t1", "run-2", 10)?
+    assert other.len() == 1
+    if other.len() == 1 {
+        assert other[0].kind == "started"
+        assert other[0].at == 130
+    }
+    assert trail(mut store, "t2", "run-1", 10)?.len() == 0
+}

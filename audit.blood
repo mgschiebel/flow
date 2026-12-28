@@ -1,0 +1,69 @@
+namespace flow.audit
+
+// The audit trail: one append-only record per transition, keyed by sequence so a list comes back in
+// order. The store's own `flow.store.Audit` metadata says who last wrote a record; this trail says what
+// happened, in order, and is what `attest` can seal as evidence.
+//
+// Sequences are caller-assigned (the engine owns the run's counter) and unique per run, so two
+// workers recording the same transition collide instead of both writing.
+
+pub const MAX_BYTES: u64 = 65_536
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Event {
+    pub seq: u64
+    /// Milliseconds, caller-supplied.
+    pub at: u64
+    /// Who caused it: a worker id, "system", or a user id.
+    pub actor: str
+    /// What happened, for example "lease-claimed", "retried", "human-answered".
+    pub kind: str
+    /// Short, token-cheap detail.
+    pub detail: str,
+}
+
+/// The trail key for one event, `audit/<run>/<20-digit seq>`.
+pub fn key(tenant: str, run: str, seq: u64) -> flow.store.Key fails { flow.store.Error } {
+    let name: str = "audit/"
+    name.push(run)
+    name.push("/")
+    pad20(mut name, seq)
+    let k: flow.store.Key = flow.store.Key.new(tenant, name)
+    flow.store.Key.check(k)?
+    k
+}
+
+/// Appends one event and returns its revision. Appending the same `(run, seq)` twice fails
+/// `Conflict`, which is how a double transition shows up in the trail.
+pub fn append<B: flow.store.Store>(mut s: B, tenant: str, run: str, event: Event) -> u64 fails { flow.store.Error } {
+    let k: flow.store.Key = key(tenant, run, event.seq)?
+    let at: u64 = event.at
+    let actor: str = event.actor.clone()
+    let body: Vec<u8> = flow.record.encode(event.clone())
+    s.put(k, move body, flow.store.Audit.new(actor, at, "audit"), .Missing, MAX_BYTES)?
+}
+
+/// A run's trail in sequence order, at most `limit` events.
+pub fn trail<B: flow.store.Store>(mut s: B, tenant: str, run: str, limit: u64) -> Vec<Event> fails { flow.store.Error } {
+    let base: str = "audit/"
+    base.push(run)
+    base.push("/")
+    let items: Vec<flow.store.Summary> = s.list(tenant, base, limit)?
+    let out: Vec<Event> = []
+    for item in move items {
+        let k: flow.store.Key = flow.store.Key.new(tenant, item.name)
+        let .Some(e) = s.get(k, MAX_BYTES)? else { continue }
+        out.push(flow.record.decode<Event>(e.bytes, "audit event")?)
+    }
+    out
+}
+
+priv fn pad20(mut out: str, v: u64) {
+    let digits: str = ""
+    std.text.push_u64(mut digits, v)
+    let pad: u64 = 20 - digits.len()
+    for i in 0..pad {
+        out.push("0")
+    }
+    out.push(digits)
+}
