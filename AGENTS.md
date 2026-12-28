@@ -18,6 +18,9 @@ Rules:
 - `lease.blood`, `idem.blood`, `retry.blood`, `timer.blood`, `audit.blood` and `record.blood` are
   the frozen 0.2.x layer on top of `Store`; same rule. All time is passed in, never read from a
   clock.
+- `engine.blood` is the frozen 0.3.x composition layer; same rule. Keep its ordering guarantees when
+  editing it: arm a timer before the transition it announces, release a lease only after the
+  transition wins, and append the audit event only after the transition.
 - Every backend must pass `flow.store.check_store`. Never weaken or delete a conformance check to
   make a backend pass; report the violation instead.
 - Tests live in sibling `*_tests.blood` files. New non-trivial logic needs a test.

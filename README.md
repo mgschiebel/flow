@@ -20,6 +20,7 @@ for the refactor plan. Pure Blood, no dependencies yet, toolchain `0.0.25`.
 | `retry.blood` | Deterministic backoff `Policy`, `not_before`, `due`. |
 | `timer.blood` | Time-ordered timers: `arm`, `due`, `take`, `cancel`. |
 | `audit.blood` | Append-only audit trail: `append`, `trail`, unique caller-assigned sequences. |
+| `engine.blood` | Composition: `enqueue`, `claim_next`, `heartbeat`, `complete`/`failed`/`retry`/`suspend`/`resume`, `run_worker`, `read_step`. |
 
 Everything above sits on `Store` alone: no facade change was needed for leases, retries, timers,
 idempotency or the trail. All time is passed in by the caller (`now`, `at`, `Audit.at`), never read
@@ -111,6 +112,35 @@ normal answer rather than an exception.
   reads back in order. Sequences are caller-assigned and unique per run; a duplicate fails
   `Conflict`, which is how a double transition shows up. `Event { seq, at, actor, kind, detail }` is
   what `attest` can seal; the store's own `Audit` metadata stays as the last-writer record.
+
+## Engine (0.3.x)
+
+`flow.engine` composes the layer into durable step lifecycle, with the audit event written by the
+engine rather than the caller. Keys inside one tenant: `runs/<run>`, `steps/<run>/<step>`,
+`leases/<run>/<step>`, `timers/<at>/<run>/<step>`, `audit/<run>/<seq>`.
+
+- **Readiness is the timer list.** `enqueue`, `resume` and `retry` arm a timer at the moment the step
+  becomes claimable. `claim_next` consumes a due timer, takes the lease, moves the step to `Running`
+  and arms a timer at the lease expiry. A worker that dies is therefore found again with no extra
+  reaper, and a due timer that finds a live lease re-arms at the new expiry.
+- **One atomic write moves a step.** `Claimed { state, revision, held }` is the token; `complete`,
+  `failed`, `retry` and `suspend` compare-and-set the step record against it. A stale token (expired
+  lease, takeover, someone else moved the step) is answered `false` and changes nothing.
+- **Takeover keeps the attempt.** A `Running` step whose lease expired is reclaimed as the same
+  attempt with a bumped revision, so the old worker's token is fenced out. `retry` bumps the attempt
+  and stores `not_before` from the backoff policy.
+- **Human waits cost nothing.** `suspend` parks the step in `WaitingHuman` and arms no timer;
+  `resume` puts it back in `Running` and arms one at `now`. Resuming a step that is not waiting is
+  refused.
+- **`run_worker`** is one replayable pass: it claims due steps until `max_steps` or until nothing is
+  claimable, applies a `Verdict` from the handler (`Complete`, `Fail`, `Retry`, `Suspend`), and
+  returns how many were handled. `now` is fixed for the pass, so a retry it schedules is due only on
+  a later pass with a later clock.
+- **Crash ordering.** Timers are armed *before* the transition they announce, and the lease is
+  released only after the transition wins, so a crash cannot lose a step. The audit event is
+  appended after the transition: a crash between the two leaves a skipped sequence in the trail,
+  never an event for a transition that did not happen. The step record's own store audit metadata
+  still names the actor, time and reason, so reconciliation can re-append.
 
 ## Develop
 

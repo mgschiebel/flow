@@ -1,0 +1,293 @@
+namespace flow.engine
+
+// Composed flows: enqueue → claim → finish, retries, human waits, lease expiry and takeover, the
+// worker loop, and the trail each operation leaves behind. Time is passed in, so every flow below is
+// a fixed, replayable script.
+
+priv fn run1() -> flow.store.Mem {
+    flow.store.Mem.new()
+}
+
+priv fn always_complete(c: Claimed) -> Verdict {
+    Verdict.Complete
+}
+
+priv fn judge(c: Claimed) -> Verdict {
+    if c.step == "bad" {
+        return Verdict.Fail { reason: "nope" }
+    }
+    if c.step == "slow" {
+        return Verdict.Retry { reason: "try later" }
+    }
+    Verdict.Complete
+}
+
+priv fn step_of(mut s: flow.store.Mem, run: str, step: str) -> Step {
+    match read_step(mut s, "t1", run, step) ?? .None {
+        .Some(v) => v,
+        .None => Step { run: "", id: "", state: .Pending, owner: "" },
+    }
+}
+
+test "enqueue adds a step once, in pending" {
+    let s = run1()
+    match enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)? {
+        .Added { revision } => assert revision == 1,
+        _ => assert false,
+    }
+    match enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)? {
+        .Already { revision } => assert revision == 1,
+        _ => assert false,
+    }
+    let want: flow.run.State = .Pending
+    assert step_of(mut s, "run-1", "step-1").state == want
+}
+
+test "enqueue refuses an id that is not one segment" {
+    let s = run1()
+    let bad: bool = try {
+        let _ = enqueue(mut s, "t1", Target { run: "run/1", step: "step-1" }, "op", 100)?
+        false
+    } catch {
+        flow.store.Error.Malformed { .. } => true,
+        e => {
+            dbg(e)
+            false
+        }
+    }
+    assert bad
+}
+
+test "enqueue then claim then complete" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => {
+            let running: flow.run.State = .Running { attempt: 1 }
+            assert c.state == running
+            assert c.revision == 2
+            assert c.held.lease.holder == "w1"
+            assert c.held.lease.expires_at == 150
+            match claim_next(mut s, "t1", "w2", 100, 50)? {
+                .Idle => {}
+                _ => assert false,
+            }
+            assert complete(mut s, "t1", c, 120)?
+        }
+        _ => assert false,
+    }
+    let done: flow.run.State = .Completed
+    assert step_of(mut s, "run-1", "step-1").state == done
+    match claim_next(mut s, "t1", "w1", 120, 50)? {
+        .Idle => {}
+        _ => assert false,
+    }
+}
+
+test "a retry waits out the backoff and then runs the next attempt" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    let policy: flow.retry.Policy = flow.retry.Policy { base_ms: 10, factor: 2, max_ms: 60_000 }
+    match claim_next(mut s, "t1", "w1", 100, 1_000)? {
+        .Ours(c) => assert retry(mut s, "t1", c, "transient", 100, policy)?,
+        _ => assert false,
+    }
+    let waiting: flow.run.State = .Retry { attempt: 2, not_before: 110 }
+    assert step_of(mut s, "run-1", "step-1").state == waiting
+    match claim_next(mut s, "t1", "w1", 109, 1_000)? {
+        .Idle => {}
+        _ => assert false,
+    }
+    match claim_next(mut s, "t1", "w1", 110, 1_000)? {
+        .Ours(c) => {
+            let running: flow.run.State = .Running { attempt: 2 }
+            assert c.state == running
+            assert retry(mut s, "t1", c, "still transient", 110, policy)?
+        }
+        _ => assert false,
+    }
+    let again: flow.run.State = .Retry { attempt: 3, not_before: 130 }
+    assert step_of(mut s, "run-1", "step-1").state == again
+}
+
+test "fail is terminal and leaves no timer behind" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => assert failed(mut s, "t1", c, "boom", 110)?,
+        _ => assert false,
+    }
+    let dead: flow.run.State = .Failed { reason: "boom" }
+    assert step_of(mut s, "run-1", "step-1").state == dead
+    match claim_next(mut s, "t1", "w1", 150, 50)? {
+        .Skipped => {}
+        _ => assert false,
+    }
+    match claim_next(mut s, "t1", "w1", 500, 50)? {
+        .Idle => {}
+        _ => assert false,
+    }
+}
+
+test "a human wait parks the step until it is resumed" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 100)? {
+        .Ours(c) => assert suspend(mut s, "t1", c, "approve the outline", 110)?,
+        _ => assert false,
+    }
+    let parked: flow.run.State = .WaitingHuman { attempt: 1 }
+    assert step_of(mut s, "run-1", "step-1").state == parked
+    match claim_next(mut s, "t1", "w1", 200, 100)? {
+        .Skipped => {}
+        _ => assert false,
+    }
+    assert resume(mut s, "t1", Target { run: "run-1", step: "step-1" }, "writer", 300)?
+    match claim_next(mut s, "t1", "w1", 300, 100)? {
+        .Ours(c) => {
+            let resumed: flow.run.State = .Running { attempt: 1 }
+            assert c.state == resumed
+            assert complete(mut s, "t1", c, 310)?
+        }
+        _ => assert false,
+    }
+    assert !(resume(mut s, "t1", Target { run: "run-1", step: "step-1" }, "writer", 400)?)
+}
+
+test "an expired lease is recovered and the old token is fenced out" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => {
+            assert c.held.lease.epoch == 1
+            // w1 keeps the lease alive past the safety timer, so the next pass finds it busy.
+            match heartbeat(mut s, "t1", c, 140, 100)? {
+                .Some(next) => assert next.lease.expires_at == 240,
+                .None => assert false,
+            }
+            match claim_next(mut s, "t1", "w2", 150, 50)? {
+                .Skipped => {}
+                _ => assert false,
+            }
+            // Nobody renewed further: at 240 the lease is free and w2 takes over the same attempt.
+            match claim_next(mut s, "t1", "w2", 240, 50)? {
+                .Ours(taken) => {
+                    assert taken.held.lease.holder == "w2"
+                    assert taken.held.lease.epoch == 2
+                    let running: flow.run.State = .Running { attempt: 1 }
+                    assert taken.state == running
+                    assert !(complete(mut s, "t1", c, 250)?)
+                    assert complete(mut s, "t1", taken, 250)?
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let done: flow.run.State = .Completed
+    assert step_of(mut s, "run-1", "step-1").state == done
+}
+
+test "the worker loop drains due steps and stops when nothing is due" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "a" }, "op", 100)?
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "b" }, "op", 100)?
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "c" }, "op", 100)?
+    assert run_worker(mut s, "t1", "w1", 100, 50, 10, always_complete)? == 3
+    let done: flow.run.State = .Completed
+    assert step_of(mut s, "run-1", "a").state == done
+    assert step_of(mut s, "run-1", "b").state == done
+    assert step_of(mut s, "run-1", "c").state == done
+    assert run_worker(mut s, "t1", "w1", 100, 50, 10, always_complete)? == 0
+}
+
+test "the worker loop applies the handler's verdict" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "good" }, "op", 100)?
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "bad" }, "op", 100)?
+    assert run_worker(mut s, "t1", "w1", 100, 50, 10, judge)? == 2
+    let done: flow.run.State = .Completed
+    let dead: flow.run.State = .Failed { reason: "nope" }
+    assert step_of(mut s, "run-1", "good").state == done
+    assert step_of(mut s, "run-1", "bad").state == dead
+}
+
+test "the loop respects max_steps" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "a" }, "op", 100)?
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "b" }, "op", 100)?
+    assert run_worker(mut s, "t1", "w1", 100, 50, 1, always_complete)? == 1
+    assert run_worker(mut s, "t1", "w1", 100, 50, 10, always_complete)? == 1
+}
+
+test "the trail records the life of a step in order" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => assert complete(mut s, "t1", c, 120)?,
+        _ => assert false,
+    }
+    let seen: Vec<flow.audit.Event> = flow.audit.trail(mut s, "t1", "run-1", 10)?
+    assert seen.len() == 3
+    if seen.len() == 3 {
+        assert seen[0].kind == "enqueued"
+        assert seen[0].seq == 1
+        assert seen[0].at == 100
+        assert seen[1].kind == "claimed"
+        assert seen[1].seq == 2
+        assert seen[1].actor == "w1"
+        assert seen[2].kind == "completed"
+        assert seen[2].seq == 3
+        assert seen[2].at == 120
+    }
+}
+
+test "retry and human wait are in the trail too" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    let policy: flow.retry.Policy = flow.retry.Policy { base_ms: 10, factor: 2, max_ms: 60_000 }
+    match claim_next(mut s, "t1", "w1", 100, 1_000)? {
+        .Ours(c) => assert retry(mut s, "t1", c, "transient", 100, policy)?,
+        _ => assert false,
+    }
+    match claim_next(mut s, "t1", "w1", 110, 1_000)? {
+        .Ours(c) => assert suspend(mut s, "t1", c, "need a human", 120)?,
+        _ => assert false,
+    }
+    assert resume(mut s, "t1", Target { run: "run-1", step: "step-1" }, "writer", 200)?
+    let seen: Vec<flow.audit.Event> = flow.audit.trail(mut s, "t1", "run-1", 10)?
+    assert seen.len() == 6
+    if seen.len() == 6 {
+        assert seen[0].kind == "enqueued"
+        assert seen[1].kind == "claimed"
+        assert seen[2].kind == "retried"
+        assert seen[3].kind == "claimed"
+        assert seen[4].kind == "waiting-human"
+        assert seen[4].detail == "need a human"
+        assert seen[5].kind == "resumed"
+        assert seen[5].seq == 6
+    }
+}
+
+test "tenants cannot see each other's runs" {
+    let s = run1()
+    let _ = enqueue(mut s, "t1", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    let _ = enqueue(mut s, "t2", Target { run: "run-1", step: "step-1" }, "op", 100)?
+    match claim_next(mut s, "t1", "w1", 100, 50)? {
+        .Ours(c) => assert complete(mut s, "t1", c, 110)?,
+        _ => assert false,
+    }
+    let done: flow.run.State = .Completed
+    let pending: flow.run.State = .Pending
+    assert step_of(mut s, "run-1", "step-1").state == done
+    match read_step(mut s, "t2", "run-1", "step-1")? {
+        .Some(v) => assert v.state == pending,
+        .None => assert false,
+    }
+    match claim_next(mut s, "t2", "w2", 100, 50)? {
+        .Ours(c) => assert complete(mut s, "t2", c, 110)?,
+        _ => assert false,
+    }
+    let seen: Vec<flow.audit.Event> = flow.audit.trail(mut s, "t1", "run-1", 10)?
+    assert seen.len() == 3
+}

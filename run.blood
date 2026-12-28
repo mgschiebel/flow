@@ -7,7 +7,7 @@ namespace flow.run
 // passed), which keeps replays and tests deterministic.
 
 /// Where a run or step is. `attempt` is the number of the current attempt, starting at 1.
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
 pub enum State {
     /// Created but not started.
     Pending,

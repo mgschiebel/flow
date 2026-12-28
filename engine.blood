@@ -1,0 +1,504 @@
+namespace flow.engine
+
+// The composition layer: one call moves one step of a durable run, and the audit event for that move
+// is written by the engine, not by the caller. Built only on `flow.store`, `flow.lease`,
+// `flow.timer`, `flow.run`, `flow.retry` and `flow.audit`; no facade change and no clock.
+//
+// Keys inside one tenant:
+//   runs/<run>            run record (audit sequence)
+//   steps/<run>/<step>    step record (the truth for that step)
+//   leases/<run>/<step>   worker lease for that step
+//   timers/<at>/<run>/<step>  readiness: when the step may be claimed, or when its lease expires
+//   audit/<run>/<seq>     the trail
+//
+// Readiness is the timer list. `enqueue`, `resume` and `retry` arm a timer for the moment the step
+// becomes claimable; `claim_next` consumes a due timer, takes the lease, and moves the step into
+// `Running`. Every claim also arms a timer at the lease expiry, so a worker that dies is found again
+// with no extra reaper.
+//
+// What a crash can leave behind, and why it is safe:
+//   * The step record is the truth. A transition is one compare-and-set write, fenced by the
+//     revision the claim handed out; a stale worker loses and is told `false`.
+//   * The audit event is appended after the transition. A crash between the two leaves a gap in
+//     the trail (a skipped sequence), never an event for a transition that did not happen. The step
+//     record's own store audit metadata still names the actor, time and reason.
+//   * A claim takes the lease before the step. If the step write loses, the lease is released; a
+//     claim never leaves a step it does not own.
+
+/// Longest step or run record read or written.
+pub const MAX_BYTES: u64 = 4_096
+
+/// Which step of which run a call is about. A named pair, because `run` and `step` sit next to
+/// each other at call sites and swapping them would address the wrong step silently.
+pub struct Target {
+    pub run: str
+    pub step: str,
+}
+
+/// The step record: the truth for one step.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Step {
+    pub run: str
+    pub id: str
+    pub state: flow.run.State
+    /// Worker holding the lease when this record was last written; "" when free.
+    pub owner: str,
+}
+
+/// The run record. It carries the audit sequence, which is the only per-run counter the engine needs.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Run {
+    pub run: str
+    pub seq: u64
+    pub created_at: u64
+    pub updated_at: u64,
+}
+
+/// A step we hold: the token for complete/failed/retry/suspend. The state and revision are the ones
+/// the claim wrote, so a stale token cannot move the step.
+@derive(std.Show)
+pub struct Claimed {
+    pub run: str
+    pub step: str
+    pub state: flow.run.State
+    pub revision: u64
+    pub held: flow.lease.Held,
+}
+
+/// One pass of the worker side.
+@derive(std.Show)
+pub enum Look {
+    /// Ours to work on until the lease expires; finish with complete/failed/retry/suspend.
+    Ours(Claimed),
+    /// No timer is due.
+    Idle,
+    /// Timers were due but nothing was claimable: a live lease (a timer was re-armed), a step
+    /// waiting for a human, a finished step, or a retry that is not due yet.
+    Skipped,
+    /// Another worker moved the step between the timer and the write.
+    Raced,
+}
+
+/// The result of `enqueue`.
+@derive(Copy, std.Show)
+pub enum Enqueued {
+    Added { revision: u64 },
+    /// The step already exists; nothing changed.
+    Already { revision: u64 },
+    Raced,
+}
+
+/// What a worker says about the step it just worked on.
+@derive(std.Show)
+pub enum Verdict {
+    Complete,
+    Fail { reason: str },
+    Retry { reason: str },
+    Suspend { prompt: str },
+}
+
+/// Adds one step to a run in `Pending`, ready to be claimed at `now`. Audits "enqueued".
+pub fn enqueue<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    t: Target,
+    actor: str,
+    now: u64,
+) -> Enqueued fails { flow.store.Error } {
+    let k: flow.store.Key = step_key(tenant, t.run, t.step)?
+    // The timer is armed first and is idempotent, so a crash between the two writes cannot leave a
+    // Pending step with nothing to discover it, and a retried `enqueue` re-arms a lost timer.
+    let _ = arm(mut s, tenant, t, now, actor, "ready")?
+    let rec: Step = Step { run: t.run.clone(), id: t.step.clone(), state: .Pending, owner: "" }
+    let rev: Option<u64> = try {
+        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "enqueued"), .Missing, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+    if rev is .Some(revision) {
+        let _ = record(mut s, tenant, t.run, now, actor, "enqueued", t.step.clone())?
+        return .Added { revision }
+    }
+    if revision_of(mut s, tenant, t)? is .Some(revision) {
+        return .Already { revision }
+    }
+    .Raced
+}
+
+/// Claims at most one due step: consumes a due timer, takes the lease and moves the step into
+/// `Running` (or recovers a `Running` step whose lease expired). Arms the lease-expiry timer and
+/// audits "claimed".
+pub fn claim_next<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    worker: str,
+    now: u64,
+    ttl: u64,
+) -> Look fails { flow.store.Error } {
+    let due: Vec<flow.timer.Due> = flow.timer.due(mut s, tenant, now, 1)?
+    if due.len() == 0 {
+        return .Idle
+    }
+    let .Some(t) = due.get_cloned(0) else { return .Idle }
+    let parts: Vec<str> = t.timer.id.split("/")
+    if !(flow.timer.take(mut s, t, flow.store.Audit.new(worker, now, "timer-fired"))?) {
+        return .Raced
+    }
+    if parts.len() != 2 {
+        return .Skipped
+    }
+    let run: str = parts[0].clone()
+    let step: str = parts[1].clone()
+    let k: flow.store.Key = step_key(tenant, run, step)?
+    let .Some(entry) = s.get(k.clone(), MAX_BYTES)? else { return .Skipped }
+    let cur: Step = flow.record.decode<Step>(entry.bytes, "step")?
+    let target: Option<flow.run.State> = match cur.state {
+        .Pending => .Some(.Running { attempt: 1 }),
+        .Retry { not_before, attempt } => {
+            if not_before <= now {
+                .Some(.Running { attempt })
+            } else {
+                let _ = arm(mut s, tenant, Target { run: run.clone(), step: step.clone() }, not_before, worker, "retry-wait")?
+                .None
+            }
+        }
+        .Running { attempt } => .Some(.Running { attempt }),
+        _ => .None,
+    }
+    let .Some(state) = target else { return .Skipped }
+    let lk: flow.store.Key = lease_key(tenant, run, step)?
+    let taken: flow.lease.Claim = flow.lease.claim(mut s, lk, worker, now, ttl)?
+    let held: flow.lease.Held = match taken {
+        .Busy { lease } => {
+            let _ = arm(mut s, tenant, Target { run: run.clone(), step: step.clone() }, lease.expires_at, worker, "lease-busy")?
+            return .Skipped
+        }
+        .Acquired { lease, revision } => flow.lease.Held { lease, revision },
+        .Raced => return .Raced,
+    }
+    let rec: Step = Step { run: run.clone(), id: step.clone(), state: state.clone(), owner: worker.clone() }
+    let rev: Option<u64> = try {
+        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(worker, now, "claimed"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+    if rev is .Some(revision) {
+        let _ = arm(mut s, tenant, Target { run: run.clone(), step: step.clone() }, std.u64.saturating_add(now, ttl), worker, "lease-expiry")?
+        let _ = record(mut s, tenant, run, now, worker, "claimed", step.clone())?
+        return .Ours(Claimed { run, step, state, revision, held })
+    }
+    let _ = flow.lease.release(mut s, lk, held, now)?
+    .Raced
+}
+
+/// Extends the lease held by a claimed step. No audit event: heartbeats are frequent, and the
+/// step's store audit metadata already moves with them.
+pub fn heartbeat<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    c: Claimed,
+    now: u64,
+    ttl: u64,
+) -> Option<flow.lease.Held> fails { flow.store.Error } {
+    let lk: flow.store.Key = lease_key(tenant, c.run, c.step)?
+    flow.lease.renew(mut s, lk, c.held, now, ttl)?
+}
+
+/// Moves the step to `Completed`. `false` means the token is stale: the lease or the step moved on.
+pub fn complete<B: flow.store.Store>(mut s: B, tenant: str, c: Claimed, now: u64) -> bool fails { flow.store.Error } {
+    advance(mut s, tenant, c, .Succeed, now, "completed", c.step.clone())?
+}
+
+/// Moves the step to `Failed`; the reason goes into the trail. Never retried afterwards.
+pub fn failed<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    c: Claimed,
+    reason: str,
+    now: u64,
+) -> bool fails { flow.store.Error } {
+    advance(mut s, tenant, c, .Fail { reason: reason.clone() }, now, "failed", reason.clone())?
+}
+
+/// Moves the step to `Retry` with the backoff policy's `not_before`, and arms the retry timer.
+pub fn retry<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    c: Claimed,
+    reason: str,
+    now: u64,
+    policy: flow.retry.Policy,
+) -> bool fails { flow.store.Error } {
+    let at: u64 = policy.not_before(attempt_of(c.state), now)
+    // Armed first: if the transition loses the step to a takeover, the stray timer only makes the
+    // next pass look at the step, and a crash cannot lose the retry.
+    let _ = arm(mut s, tenant, Target { run: c.run.clone(), step: c.step.clone() }, at, c.held.lease.holder, "retry-due")?
+    advance(mut s, tenant, c, .Retry { not_before: at }, now, "retried", reason.clone())?
+}
+
+/// Parks the step for a human answer. No timer is armed: only `resume` makes it claimable again.
+pub fn suspend<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    c: Claimed,
+    prompt: str,
+    now: u64,
+) -> bool fails { flow.store.Error } {
+    advance(mut s, tenant, c, .Suspend, now, "waiting-human", prompt.clone())?
+}
+
+/// The human answered: moves a `WaitingHuman` step back to `Running` on the same attempt and makes
+/// it claimable at `now`. `false` when the step is not waiting for a human.
+pub fn resume<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    t: Target,
+    actor: str,
+    now: u64,
+) -> bool fails { flow.store.Error } {
+    let k: flow.store.Key = step_key(tenant, t.run, t.step)?
+    let .Some(entry) = s.get(k.clone(), MAX_BYTES)? else { return false }
+    let cur: Step = flow.record.decode<Step>(entry.bytes, "step")?
+    // Armed before the transition, so the human's answer is never lost to a crash.
+    let _ = arm(mut s, tenant, t, now, actor, "ready-after-resume")?
+    let next: flow.run.State = try {
+        flow.run.State.apply(cur.state, .Resume)?
+    } catch {
+        flow.run.Illegal { .. } => return false,
+    }
+    let rec: Step = Step { run: cur.run.clone(), id: cur.id.clone(), state: next, owner: "" }
+    let rev: Option<u64> = try {
+        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(actor, now, "resumed"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+    if rev is .None {
+        return false
+    }
+    let _ = record(mut s, tenant, t.run, now, actor, "resumed", t.step.clone())?
+    true
+}
+
+/// The worker loop: claims due steps until `max_steps` were handled or nothing is claimable, and
+/// applies what `handle` decides. `now` is fixed for the whole pass, so a pass is replayable; a
+/// retry it schedules is due only on a later pass with a later clock. Returns how many steps were
+/// handled.
+pub fn run_worker<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    worker: str,
+    now: u64,
+    ttl: u64,
+    max_steps: u64,
+    handle: Claimed -> Verdict,
+) -> u64 fails { flow.store.Error } {
+    let policy: flow.retry.Policy = flow.retry.Policy.default()
+    let done: u64 = 0
+    let races: u64 = 0
+    while done < max_steps {
+        let look: Look = claim_next(mut s, tenant, worker, now, ttl)?
+        match look {
+            .Ours(c) => {
+                let verdict: Verdict = handle(c)
+                let ok: bool = match verdict {
+                    .Complete => complete(mut s, tenant, c, now)?,
+                    .Fail { reason } => failed(mut s, tenant, c, reason, now)?,
+                    .Retry { reason } => retry(mut s, tenant, c, reason, now, policy)?,
+                    .Suspend { prompt } => suspend(mut s, tenant, c, prompt, now)?,
+                }
+                if ok {
+                    done += 1
+                }
+            }
+            .Raced => {
+                races += 1
+                if races > 3 {
+                    break
+                }
+            }
+            _ => break,
+        }
+    }
+    done
+}
+
+/// The step record, if any. Useful for a reconciler and for callers that want the state only.
+pub fn read_step<B: flow.store.Store>(mut s: B, tenant: str, run: str, step: str) -> Option<Step> fails { flow.store.Error } {
+    let k: flow.store.Key = step_key(tenant, run, step)?
+    let .Some(e) = s.get(k, MAX_BYTES)? else { return .None }
+    .Some(flow.record.decode<Step>(e.bytes, "step")?)
+}
+
+pub fn run_key(tenant: str, run: str) -> flow.store.Key fails { flow.store.Error } {
+    check_segment(run)?
+    let name: str = "runs/"
+    name.push(run)
+    let k: flow.store.Key = flow.store.Key.new(tenant, name)
+    flow.store.Key.check(k)?
+    k
+}
+
+pub fn step_key(tenant: str, run: str, step: str) -> flow.store.Key fails { flow.store.Error } {
+    check_segment(run)?
+    check_segment(step)?
+    let name: str = "steps/"
+    name.push(run)
+    name.push("/")
+    name.push(step)
+    let k: flow.store.Key = flow.store.Key.new(tenant, name)
+    flow.store.Key.check(k)?
+    k
+}
+
+pub fn lease_key(tenant: str, run: str, step: str) -> flow.store.Key fails { flow.store.Error } {
+    check_segment(run)?
+    check_segment(step)?
+    let name: str = "leases/"
+    name.push(run)
+    name.push("/")
+    name.push(step)
+    let k: flow.store.Key = flow.store.Key.new(tenant, name)
+    flow.store.Key.check(k)?
+    k
+}
+
+/// A run or step id is one key segment: no `/`, so the timer id `<run>/<step>` always splits back
+/// into exactly two parts.
+priv fn check_segment(v: str) fails { flow.store.Error } {
+    if v.len() == 0 || v.len() > 128 {
+        fail flow.store.Error.Malformed { reason: "run and step ids must be 1..=128 bytes" }
+    }
+    if v.contains("/") {
+        fail flow.store.Error.Malformed { reason: "run and step ids must not contain /" }
+    }
+    let probe: flow.store.Key = flow.store.Key.new("probe", v)
+    flow.store.Key.check(probe)?
+}
+
+/// One transition: apply the event to the token's state, compare-and-set the step record, release
+/// the lease, audit. `false` when the token is stale (another worker moved the step).
+priv fn advance<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    c: Claimed,
+    ev: flow.run.Event,
+    now: u64,
+    kind: str,
+    detail: str,
+) -> bool fails { flow.store.Error } {
+    let next: flow.run.State = try {
+        flow.run.State.apply(c.state, ev)?
+    } catch {
+        flow.run.Illegal { .. } => return false,
+    }
+    let k: flow.store.Key = step_key(tenant, c.run, c.step)?
+    let rec: Step = Step { run: c.run.clone(), id: c.step.clone(), state: next, owner: "" }
+    let rev: Option<u64> = try {
+        .Some(s.put(k, flow.record.encode(rec), flow.store.Audit.new(c.held.lease.holder, now, kind), .Revision { rev: c.revision }, MAX_BYTES)?)
+    } catch {
+        flow.store.Error.Conflict { .. } => .None,
+        _ => ?,
+    }
+    if rev is .None {
+        // Fenced out: release nothing. Our lease is either already gone or still legitimately ours
+        // until it expires, and the expiry timer will pick the step up again.
+        return false
+    }
+    let lk: flow.store.Key = lease_key(tenant, c.run, c.step)?
+    let _ = flow.lease.release(mut s, lk, c.held, now)?
+    let _ = record(mut s, tenant, c.run, now, c.held.lease.holder, kind, detail)?
+    true
+}
+
+priv fn arm<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    t: Target,
+    at: u64,
+    actor: str,
+    reason: str,
+) -> Option<u64> fails { flow.store.Error } {
+    let id: str = ""
+    id.push(t.run)
+    id.push("/")
+    id.push(t.step)
+    flow.timer.arm(mut s, tenant, flow.timer.Timer { id, at, payload: "" }, flow.store.Audit.new(actor, at, reason))?
+}
+
+priv fn revision_of<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    t: Target,
+) -> Option<u64> fails { flow.store.Error } {
+    let k: flow.store.Key = step_key(tenant, t.run, t.step)?
+    if s.get(k, MAX_BYTES)? is .Some(e) { .Some(e.revision) } else { .None }
+}
+
+priv fn attempt_of(s: flow.run.State) -> u32 {
+    match s {
+        .Running { attempt } => attempt,
+        .WaitingHuman { attempt } => attempt,
+        .Retry { attempt, .. } => attempt,
+        _ => 0,
+    }
+}
+
+/// Appends one audit event, bumping the run's sequence under compare-and-set. `false` when the
+/// sequence kept losing (`record` never invents an order it could not observe).
+priv fn record<B: flow.store.Store>(
+    mut s: B,
+    tenant: str,
+    run: str,
+    at: u64,
+    actor: str,
+    kind: str,
+    detail: str,
+) -> bool fails { flow.store.Error } {
+    let rk: flow.store.Key = run_key(tenant, run)?
+    let _ = ensure_run(mut s, rk.clone(), run, at, actor)?
+    let tries: u32 = 0
+    while tries < 3 {
+        let read_key: flow.store.Key = run_key(tenant, run)?
+        let .Some(entry) = s.get(read_key, MAX_BYTES)? else { return false }
+        let cur: Run = flow.record.decode<Run>(entry.bytes, "run")?
+        let seq: u64 = std.u64.saturating_add(cur.seq, 1)
+        let next: Run = Run { run: run.clone(), seq, created_at: cur.created_at, updated_at: at }
+        let write_key: flow.store.Key = run_key(tenant, run)?
+        let bumped: Option<u64> = try {
+            .Some(s.put(write_key, flow.record.encode(next), flow.store.Audit.new(actor, at, "audit-seq"), .Revision { rev: entry.revision }, MAX_BYTES)?)
+        } catch {
+            flow.store.Error.Conflict { .. } => .None,
+            _ => ?,
+        }
+        if bumped is .Some(_) {
+            let ev: flow.audit.Event = flow.audit.Event { seq, at, actor: actor.clone(), kind: kind.clone(), detail: detail.clone() }
+            let _ = flow.audit.append(mut s, tenant, run, ev)?
+            return true
+        }
+        tries += 1
+    }
+    false
+}
+
+priv fn ensure_run<B: flow.store.Store>(
+    mut s: B,
+    rk: flow.store.Key,
+    run: str,
+    at: u64,
+    actor: str,
+) -> bool fails { flow.store.Error } {
+    if s.get(rk.clone(), MAX_BYTES)? is .Some(_) {
+        return true
+    }
+    let rec: Run = Run { run: run.clone(), seq: 0, created_at: at, updated_at: at }
+    try {
+        let _ = s.put(rk, flow.record.encode(rec), flow.store.Audit.new(actor, at, "run-created"), .Missing, MAX_BYTES)?
+        true
+    } catch {
+        flow.store.Error.Conflict { .. } => true,
+        _ => ?,
+    }
+}
