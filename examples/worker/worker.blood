@@ -1,0 +1,64 @@
+namespace worker.example
+
+// How a consumer (Skaldsaga) runs durable work:
+//
+//   1. provide the Store layer once at the program root, together with its database provider;
+//   2. enqueue steps;
+//   3. drive them with `flow.engine.run_worker` and a pure verdict handler;
+//   4. read `flow.engine.progress` for the run's derived state.
+//
+// `sql.sqlite.Memory` here is an in-process database, so the example needs no server. Postgres is
+// the same code with the provider swapped:
+//
+//   provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), flowdb.Records } { ... }
+//
+// Everything below is engine API, never a provider type.
+
+/// Drafting finishes on its own; approving needs a human.
+priv fn handler(c: flow.engine.Claimed) -> flow.engine.Verdict {
+    if c.step == "draft" {
+        return flow.engine.Verdict.Complete
+    }
+    flow.engine.Verdict.Suspend { prompt: "approve the outline" }
+}
+
+/// The second pass, after a writer answered: everything left can finish.
+priv fn finish(c: flow.engine.Claimed) -> flow.engine.Verdict {
+    let _ = c
+    flow.engine.Verdict.Complete
+}
+
+priv fn step(run: str, id: str) -> flow.engine.Target {
+    flow.engine.Target { run: run.clone(), step: id.clone() }
+}
+
+test "a consumer provides the store layer, runs workers and reads run progress" {
+    provide { std.sys.Host, sql.sqlite.Memory, flowdb.Records } {
+        flowdb.create_schema()?
+        assert flow.engine.enqueue("acme", step("run-1", "draft"), "api", 1_000)? is .Added { .. }
+        assert flow.engine.enqueue("acme", step("run-1", "approval"), "api", 1_000)? is .Added { .. }
+
+        // One worker pass: draft completes, approval parks for a human.
+        assert flow.engine.run_worker("acme", "worker-1", 1_000, 30_000, 10, handler)? == 2
+        let parked: flow.engine.Progress = flow.engine.progress("acme", "run-1", .All, 10)?
+        assert parked.state == flow.engine.RunState.WaitingHuman
+        assert parked.completed == 1
+        assert parked.waiting_human == 1
+        assert parked.outcome == flow.run.Outcome.Pending
+
+        // The human answers, and the next pass finishes the run.
+        assert flow.engine.resume("acme", step("run-1", "approval"), "writer", 2_000)?
+        assert flow.engine.run_worker("acme", "worker-1", 2_000, 30_000, 10, finish)? == 1
+        let done: flow.engine.Progress = flow.engine.progress("acme", "run-1", .All, 10)?
+        assert done.state == flow.engine.RunState.Completed
+        assert done.outcome == flow.run.Outcome.Completed
+        assert done.completed == 2
+
+        // The audit trail is the run's history, in order, and is what attestation seals.
+        let trail: Vec<flow.audit.Event> = flow.audit.trail("acme", "run-1", 20)?
+        assert trail.len() > 0
+        if trail.len() > 0 {
+            assert trail[0].kind == "enqueued"
+        }
+    }
+}

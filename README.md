@@ -183,6 +183,24 @@ provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)), flow
 engine. The adapter passes `flow.store.check_store` in `store-sql/tests.blood` against in-memory
 SQLite, which is what local CI runs. Design notes and the Postgres mapping: `docs/postgres.md`.
 
+## Consumer example
+
+`examples/worker/` is a package that depends only on the **published** artifacts
+(`flow@v0.5.0` and `flowdb@v0.5.0` from `store-sql`) and shows the shape Skaldsaga uses:
+
+```blood
+provide { std.sys.Host, sql.sqlite.Memory, flowdb.Records } {   // or sql.pg.Open(...) for Postgres
+    flowdb.create_schema()?
+    flow.engine.enqueue("acme", flow.engine.Target { run: "run-1", step: "draft" }, "api", now)?
+    flow.engine.run_worker("acme", "worker-1", now, 30_000, 10, handler)?    // handler is pure
+    flow.engine.progress("acme", "run-1", .All, 10)?                       // derived run state
+    flow.audit.trail("acme", "run-1", 20)?                                 // the run's history
+}
+```
+
+It also proves the tag is consumable: `cd examples/worker && blood pkg lock && blood test` fetches
+both packages from GitHub and runs a complete enqueue → work → human wait → resume → complete flow.
+
 ## Develop
 
 ```sh
@@ -190,7 +208,8 @@ blood check          # core
 blood test
 blood lint
 
-cd store-sql && blood pkg lock && blood test   # SQL adapter (pins the core tag)
+cd store-sql && blood pkg lock && blood test         # SQL adapter (pins the core tag)
+cd examples/worker && blood pkg lock && blood test  # consumer of the published tag
 ```
 
 License: MIT (see LICENSE).

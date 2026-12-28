@@ -32,4 +32,6 @@ Rules:
 - Every backend must pass `flow.store.check_store`. Never weaken or delete a conformance check to
   make a backend pass; report the violation instead.
 - Tests live in sibling `*_tests.blood` files. New non-trivial logic needs a test.
+- `examples/worker/` must keep depending only on published tags, never on `../..`: it is the
+  consumability check for the release.
 - Never report green without the command output. Report failures and skipped checks honestly.
